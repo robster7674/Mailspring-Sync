@@ -224,6 +224,31 @@ static vector<string> V9_SETUP_QUERIES = {
     "CREATE INDEX IF NOT EXISTS EventRecurrenceId ON Event(calendarId, icsuid, recurrenceId)",
 };
 
+// V10: Optimize query indices for better performance
+// Reorder index keys to match common query patterns and improve performance
+// See: PERFORMANCE_INVESTIGATION.md in Mailspring repo for detailed analysis
+static vector<string> V10_SETUP_QUERIES = {
+    // ThreadCategory: Optimize for inbox/folder filtering query pattern
+    // Current: (lastMessageReceivedTimestamp DESC, value, inAllMail, unread, id)
+    // Optimized: (value, inAllMail, lastMessageReceivedTimestamp DESC) as prefix
+    // This allows filtering first, then sorting within the index
+    "DROP INDEX IF EXISTS ThreadListCategoryIndex",
+    "CREATE INDEX IF NOT EXISTS ThreadListCategoryIndex ON `ThreadCategory` (value, inAllMail, lastMessageReceivedTimestamp DESC, unread, id)",
+
+    "DROP INDEX IF EXISTS ThreadListCategorySentIndex",
+    "CREATE INDEX IF NOT EXISTS ThreadListCategorySentIndex ON `ThreadCategory` (value, inAllMail, lastMessageSentTimestamp DESC, unread, id)",
+
+    // Message: Optimize threadId + date lookup for thread message loading
+    "DROP INDEX IF EXISTS MessageListThreadIndex",
+    "CREATE INDEX IF NOT EXISTS MessageListThreadIndex ON `Message` (threadId, date ASC)",
+
+    // MessageBody: Add missing index on id for LEFT OUTER JOIN performance
+    "CREATE INDEX IF NOT EXISTS MessageBodyIdIndex ON `MessageBody` (id)",
+
+    // Contact: Ensure (accountId, email) index exists (already there from V1, but explicit for clarity)
+    "CREATE INDEX IF NOT EXISTS ContactLookupIndex ON `Contact` (accountId, email)",
+};
+
 static map<string, string> COMMON_FOLDER_NAMES = {
     {"gel\xc3\xb6scht", "trash"},
     {"papierkorb", "trash"},
