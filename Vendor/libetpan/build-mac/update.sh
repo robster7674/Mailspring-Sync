@@ -43,7 +43,13 @@ if test "x$ACTION" = xbuild -o "x$ACTION" = xinstall ; then
     tar xzf build-mac/autogen-result.tar.gz
     export SDKROOT=
     export IPHONEOS_DEPLOYMENT_TARGET=
-    ./configure --with-expat=no --with-curl=no --enable-debug > "$logfile" 2>&1
+    # --disable-db: macOS's system db.h claims DB_VERSION_MAJOR >= 3 (fooling
+    # the autoconf compile-only check) but only implements the legacy 1.85
+    # BSD DB API - no db_open/db_create/cursor support. This mismatch breaks
+    # the build on modern macOS SDKs. libetpan's own disk cache isn't used by
+    # Mailspring-Sync (SQLite is the real datastore), so just disable it,
+    # matching what autoconf already does correctly on Linux (no db.h there).
+    ./configure --with-expat=no --with-curl=no --enable-debug --disable-db > "$logfile" 2>&1
     if [[ "$?" != "0" ]]; then
       cat "$logfile"
       echo "configure failed"
