@@ -100,7 +100,7 @@ MailStore::MailStore() :
     SQLite::Statement(_db, "PRAGMA main.synchronous = NORMAL").exec();
 }
 
-static int CURRENT_VERSION = 10;
+static int CURRENT_VERSION = 9;
 static string VACUUM_TIME_KEY = "VACUUM_TIME";
 static time_t VACUUM_INTERVAL = 30 * 24 * 60 * 60; // 30 days
 
@@ -152,13 +152,6 @@ void MailStore::migrate() {
     }
     if (version < 9) {
         for (string sql : V9_SETUP_QUERIES) {
-            SQLite::Statement(_db, sql).exec();
-        }
-    }
-    if (version < 10) {
-        cout << "\nOptimizing database indices";
-        cout.flush();
-        for (string sql : V10_SETUP_QUERIES) {
             SQLite::Statement(_db, sql).exec();
         }
     }
