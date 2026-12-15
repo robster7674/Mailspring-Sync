@@ -772,6 +772,17 @@ void TaskProcessor::cleanupOldTasksAtRuntime() {
     }
 }
 
+// Tasks a local archive account can run: the ones that need no mail server. Everything
+// else is refused until the archive implements it on disk.
+bool TaskProcessor::localArchiveSupportsTask(const string & cname) {
+    static const set<string> supported = {
+        "SyncbackMetadataTask",
+        "SendFeatureUsageEventTask",
+        "ChangeRoleMappingTask",
+    };
+    return supported.count(cname) > 0;
+}
+
 // PerformLocal is run from the main thread as tasks are received from the client
 
 void TaskProcessor::performLocal(Task * task) {
@@ -789,6 +800,11 @@ void TaskProcessor::performLocal(Task * task) {
     try {
         if (task->accountId() != account->id()) {
             throw SyncException("generic", "You must provide an account id.", false);
+        }
+        if (account->isLocal() && !localArchiveSupportsTask(cname)) {
+            // Refused before the local phase changes anything, so the database never
+            // disagrees with the files on disk.
+            throw SyncException("local-archive-unsupported", cname + " is not supported in a local archive yet.", false);
         }
 
         if (cname == "ChangeUnreadTask") {

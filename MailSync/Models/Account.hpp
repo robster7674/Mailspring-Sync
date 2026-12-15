@@ -40,6 +40,8 @@ public:
 
     string refreshClientId();
     string provider();
+    bool isLocal();
+    string archivePath();
     string emailAddress();
 
     unsigned int IMAPPort();

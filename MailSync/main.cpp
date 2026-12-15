@@ -10,6 +10,7 @@
 //
 
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -35,6 +36,7 @@
 #include "MailStore.hpp"
 #include "DeltaStream.hpp"
 #include "SyncWorker.hpp"
+#include "LocalStoreWorker.hpp"
 #include "MetadataWorker.hpp"
 #include "MetadataExpirationWorker.hpp"
 #include "DAVWorker.hpp"
@@ -69,6 +71,7 @@ using option::ArgStatus;
 
 shared_ptr<SyncWorker> bgWorker = nullptr;
 shared_ptr<SyncWorker> fgWorker = nullptr;
+shared_ptr<LocalStoreWorker> localWorker = nullptr;
 shared_ptr<DAVWorker> davWorker = nullptr;
 shared_ptr<GoogleContactsWorker> contactsWorker = nullptr;
 shared_ptr<MicrosoftCalendarWorker> microsoftCalendarWorker = nullptr;
@@ -637,6 +640,37 @@ done:
 // captive-portal machine fails the request outright. Neither is a crash, so report them
 // the way a bad password or unreachable host is already reported. error_offline carries
 // the isOffline() flag the client used to recover from the crash dump.
+// A local archive has nothing to log in to. Its check is that the archive directory exists
+// (or can be created) and can be written to, which is what adding the account needs.
+int runTestLocalArchive(shared_ptr<Account> account) {
+    json resp = {
+        {"error", nullptr},
+        {"error_service", "local"},
+        {"log", ""},
+        {"account", nullptr}
+    };
+    try {
+        auto root = std::filesystem::u8path(account->archivePath());
+        std::filesystem::create_directories(root);
+        auto probe = root / ".mailspring-write-test";
+        {
+            std::ofstream out(probe, std::ios::trunc);
+            out << "ok";
+            if (!out.good()) {
+                throw std::runtime_error("The folder " + account->archivePath() + " cannot be written to.");
+            }
+        }
+        std::filesystem::remove(probe);
+    } catch (std::exception & ex) {
+        resp["error"] = ex.what();
+        cout << resp.dump();
+        return 1;
+    }
+    resp["account"] = account->toJSON();
+    cout << resp.dump();
+    return 0;
+}
+
 int runTestAuthReportingExceptions(shared_ptr<Account> account) {
     string errorService = "imap";
     string error = "";
@@ -1081,10 +1115,13 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                     ids.push_back(id.get<string>());
                 }
                 if (fgWorker) fgWorker->idleQueueBodiesToSync(ids);
+                // A local archive stores every body as it ingests, so a missing one means the
+                // file changed on disk: rescan.
+                if (account->isLocal()) MailUtils::wakeAllWorkers();
                 interruptForeground = true;
             }
 
-            if (type == "sync-calendar") {
+            if (type == "sync-calendar" && !account->isLocal()) {
                 // Requests not yet served. One arriving during a pass may follow a write the pass
                 // listed too early to see, so it earns one more pass, shared with any others.
                 static atomic<int> calendarSyncRequests { 0 };
@@ -1113,7 +1150,7 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                 }
             }
 
-            if (type == "search-remote") {
+            if (type == "search-remote" && !account->isLocal()) {
                 if (!searchWorker) {
                     searchWorker = make_shared<SearchWorker>(account);
                     std::thread([]() {
@@ -1381,7 +1418,35 @@ string exectuablePath = argv[0];
     curl_global_init(CURL_GLOBAL_ALL);
 
     if (mode == "test") {
+        if (account->isLocal()) {
+            return runTestLocalArchive(account);
+        }
         return runTestAuthReportingExceptions(account);
+    }
+
+    if (mode == "sync" && account->isLocal()) {
+        spdlog::get("logger")->info("------------- Starting Local Archive ({}) ---------------", account->archivePath());
+        bgThread = new std::thread([&]() {
+            SetThreadName("local");
+            localWorker = make_shared<LocalStoreWorker>(account);
+            localWorker->run();
+        });
+        metadataThread = new std::thread([&]() {
+             SetThreadName("metadata");
+             metadataWorker = make_shared<MetadataWorker>(account);
+             metadataWorker->run();
+        });
+        metadataExpirationThread = new std::thread([&]() {
+            SetThreadName("metadataExpiration");
+            metadataExpirationWorker = make_shared<MetadataExpirationWorker>(account->id());
+            metadataExpirationWorker->run();
+        });
+        if (!options[ORPHAN]) {
+            runListenOnMainThread(account);
+        } else {
+            bgThread->join(); // will block forever.
+        }
+        return 0;
     }
 
     if (mode == "sync") {

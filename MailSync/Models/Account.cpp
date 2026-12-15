@@ -49,6 +49,14 @@ string Account::valid() {
 
     json & s = _data["settings"];
 
+    // A local archive has no servers: its messages are files under archive_path.
+    if (isLocal()) {
+        if (!(s.count("archive_path") && s["archive_path"].is_string() && s["archive_path"].get<string>() != "")) {
+            return "archive_path";
+        }
+        return "";
+    }
+
     if (!(s.count("refresh_token") || s.count("imap_password"))) {
         return "imap_password or refresh_token";
     }
@@ -72,6 +80,14 @@ string Account::valid() {
 
 string Account::provider() {
     return _data["provider"].get<string>();
+}
+
+bool Account::isLocal() {
+    return _data.count("provider") && _data["provider"] == "local";
+}
+
+string Account::archivePath() {
+    return _data["settings"]["archive_path"].get<string>();
 }
 
 string Account::emailAddress() {
