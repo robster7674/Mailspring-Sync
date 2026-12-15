@@ -12,6 +12,7 @@
 #include <stdio.h>
 
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <MailCore/MailCore.h>
@@ -58,15 +59,21 @@ public:
     // One pass: brings the folders and messages in the database in line with the disk.
     void scan();
 
-    // Runs the remote phase of the account's tasks. Local archives only accept tasks that
-    // need no mail server (see TaskProcessor::localArchiveSupportsTask).
-    void performRemoteTasks();
+    // need-bodies from the client: read these messages' files again on the next pass.
+    // Called from the main thread.
+    void queueBodiesToIngest(const vector<string> & messageIds);
 
 private:
+    std::mutex bodiesMtx;
+    vector<string> bodiesToIngest;
+
     string rootPath();
     vector<string> folderPathsOnDisk();
     shared_ptr<Folder> ensureFolder(const string & path);
     void scanFolder(Folder & folder);
+    bool ingestFile(Folder & folder, const string & filePath, uint32_t uid, MessageFlag flags, bool withBody);
+    bool hasBody(const string & messageId);
+    void ingestQueuedBodies();
 
     json readIndex(const string & dir);
     void writeIndex(const string & dir, json & index);

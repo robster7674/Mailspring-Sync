@@ -89,14 +89,10 @@ def test_follows_files_added_removed_and_flagged_on_disk(proc, archive):
     write_eml(archive / "INBOX", "d.eml", mailgen.message(4))
     (archive / "INBOX" / "a.eml").unlink()
     proc.wake()
-    proc.wait_for(lambda: message_count(proc) == 4, timeout=30, what="d.eml added")
-    # a.eml's message is kept as an orphan for one pass, so a file moved to another folder
-    # by hand keeps its message, and is swept on the next.
-    proc.wake()
     proc.wait_for(
         lambda: {r["subject"] for r in rows(proc, "SELECT subject FROM Message")} ==
                 {"Message 2", "Message 4", "Nested folder"},
-        timeout=30, what="a.eml's message swept")
+        timeout=30, what="d.eml added and a.eml's message removed")
     index = json.loads((archive / "INBOX" / INDEX).read_text())
     assert index["messages"]["d.eml"]["uid"] == 3   # UIDs are never reused
 
@@ -172,3 +168,80 @@ def test_reset_rebuilds_from_disk_and_never_touches_files(proc, archive):
     # The index survives a reset, so the same files keep the same UIDs.
     uids = {r["remoteUID"] for r in rows(proc, "SELECT remoteUID FROM MessageFolder")}
     assert uids == {1, 2}
+
+
+def test_renamed_directory_keeps_its_messages(proc, archive):
+    proc.start()
+    proc.wait_for(lambda: message_count(proc) == 3, timeout=30, what="initial ingest")
+    before = rows(proc, "SELECT id FROM Message WHERE subject = 'Nested folder'")[0]["id"]
+    (archive / "Projects" / "2024").rename(archive / "Projects" / "2025")
+    proc.wake()
+    proc.wait_for(lambda: "Projects/2025" in proc.db_folders() and "Projects/2024" not in proc.db_folders(),
+                  timeout=30, what="folder renamed")
+    # The message is orphaned when its folder goes and found again in the new one.
+    assert rows(proc, "SELECT id FROM Message WHERE subject = 'Nested folder'")[0]["id"] == before
+    assert rows(proc, "SELECT COUNT(*) AS n FROM MessageFolder WHERE messageId = ?", before)[0]["n"] == 1
+
+
+def test_second_copy_of_a_message_is_placed_without_storing_its_body_again(proc, archive):
+    write_eml(archive / "Sent", "copy.eml", (archive / "INBOX" / "a.eml").read_bytes())
+    proc.start()
+    proc.wait_for(lambda: rows(proc, "SELECT COUNT(*) AS n FROM MessageFolder")[0]["n"] == 4,
+                  timeout=30, what="4 placements")
+    assert message_count(proc) == 3
+    assert proc.db_folders()["Sent"]["role"] == "sent"
+    body = rows(proc, "SELECT body FROM ThreadSearch WHERE ThreadSearch MATCH 'Message AND 1'")
+    assert len(body) == 1
+    assert body[0]["body"].count("body of message 1.") == 1
+
+
+def test_replaced_index_places_files_again_under_their_new_uids(proc, archive):
+    proc.start()
+    proc.wait_for(lambda: message_count(proc) == 3, timeout=30, what="initial ingest")
+    proc.stop()
+    # A rebuilt index numbers the files the other way round.
+    index = json.loads((archive / "INBOX" / INDEX).read_text())
+    index["uidvalidity"] += 1
+    index["messages"]["a.eml"]["uid"], index["messages"]["b.eml"]["uid"] = 2, 1
+    (archive / "INBOX" / INDEX).write_text(json.dumps(index))
+
+    proc.start()
+    def placed():
+        return {r["subject"]: r["remoteUID"] for r in rows(
+            proc, "SELECT Message.subject, MessageFolder.remoteUID FROM MessageFolder "
+                  "JOIN Message ON Message.id = MessageFolder.messageId "
+                  "JOIN Folder ON Folder.id = MessageFolder.folderId WHERE Folder.path = 'INBOX'")}
+    proc.wait_for(lambda: placed() == {"Message 1": 2, "Message 2": 1}, timeout=30, what="files placed again")
+
+
+def test_unreadable_directory_does_not_stop_the_scan(proc, archive):
+    locked = archive / "lost+found"
+    locked.mkdir()
+    (locked / "inner").mkdir()
+    locked.chmod(0)
+    try:
+        proc.start()
+        proc.wait_for(lambda: message_count(proc) == 3, timeout=30, what="ingest despite unreadable dir")
+    finally:
+        locked.chmod(0o755)
+
+
+def test_remote_search_ends_at_once(proc):
+    proc.start()
+    proc.wait_for(lambda: message_count(proc) == 3, timeout=30, what="initial ingest")
+    proc.send({"type": "search-remote", "searchId": "s1", "criteria": {"all": "Message"}})
+    proc.wait_for(lambda: any(m.get("id") == "s1" and m.get("done") for d in proc.deltas("ProcessSearchResult")
+                              for m in d.models), timeout=10, what="search done")
+
+
+def test_supported_task_runs_without_waiting_for_the_rescan(proc):
+    proc.start()
+    proc.wait_for(lambda: message_count(proc) == 3, timeout=30, what="initial ingest")
+    task_id = proc.queue_task({"__cls": "ChangeRoleMappingTask", "path": "Projects", "role": "archive"})
+
+    def status():
+        r = rows(proc, "SELECT data FROM Task WHERE id = ?", task_id)
+        return json.loads(r[0]["data"])["status"] if r else None
+
+    proc.wait_for(lambda: status() == "complete", timeout=10, what="task complete")
+    assert proc.db_folders()["Projects"]["role"] == "archive"

@@ -1068,6 +1068,11 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                 Task task{packet["task"]};
                 processor.performLocal(&task);
                 tasksPerformedLocally += 1;
+
+                // A local archive runs the remote phase on its worker's next pass.
+                if (account->isLocal()) {
+                    MailUtils::wakeAllWorkers();
+                }
         
                 // interrupt the foreground sync worker to do the remote part of the task. We wait a short time
                 // because we want tasks queued back to back to run ASAP and not fight for locks with remote
@@ -1115,9 +1120,10 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                     ids.push_back(id.get<string>());
                 }
                 if (fgWorker) fgWorker->idleQueueBodiesToSync(ids);
-                // A local archive stores every body as it ingests, so a missing one means the
-                // file changed on disk: rescan.
-                if (account->isLocal()) MailUtils::wakeAllWorkers();
+                if (localWorker) {
+                    localWorker->queueBodiesToIngest(ids);
+                    MailUtils::wakeAllWorkers();
+                }
                 interruptForeground = true;
             }
 
@@ -1150,7 +1156,12 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                 }
             }
 
-            if (type == "search-remote" && !account->isLocal()) {
+            if (type == "search-remote" && account->isLocal()) {
+                // Every search the client sends must end with a done result. A local archive
+                // has no server to search; its local index already covers all of its mail.
+                SharedDeltaStream()->sendSearchResult({{"id", SearchWorker::searchIdOf(packet)}, {"accountId", account->id()},
+                                                       {"done", true}, {"error", "local-archive-unsupported"}});
+            } else if (type == "search-remote") {
                 if (!searchWorker) {
                     searchWorker = make_shared<SearchWorker>(account);
                     std::thread([]() {

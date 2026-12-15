@@ -9,9 +9,16 @@
 #include "LocalStoreWorker.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <set>
+
+#ifdef _MSC_VER
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "MailUtils.hpp"
 #include "MailStoreTransaction.hpp"
@@ -40,7 +47,8 @@ static bool isHidden(const fs::path & p) {
 }
 
 static bool isMessageFile(const fs::directory_entry & entry) {
-    if (!entry.is_regular_file() || isHidden(entry.path())) {
+    std::error_code ec;
+    if (!entry.is_regular_file(ec) || isHidden(entry.path())) {
         return false;
     }
     string ext = entry.path().extension().u8string();
@@ -48,14 +56,28 @@ static bool isMessageFile(const fs::directory_entry & entry) {
     return ext == ".eml";
 }
 
+// Only top-level directories get roles: "2019/Sent" is a folder of old sent mail, not the
+// account's Sent folder.
 static string roleForLocalPath(const string & path) {
-    string name = path.substr(path.find_last_of('/') == string::npos ? 0 : path.find_last_of('/') + 1);
+    if (path.find('/') != string::npos) {
+        return "";
+    }
+    string name = path;
     transform(name.begin(), name.end(), name.begin(), ::tolower);
     if (name == "inbox") {
         return "inbox";
     }
     auto common = COMMON_FOLDER_NAMES.find(name);
     return common == COMMON_FOLDER_NAMES.end() ? "" : common->second;
+}
+
+static Data * readFile(const string & path) {
+#ifdef _MSC_VER
+    wstring_convert<codecvt_utf8<wchar_t>, wchar_t> convert;
+    return Data::dataWithContentsOfFile(AS_WIDE_MCSTR(convert.from_bytes(path)));
+#else
+    return Data::dataWithContentsOfFile(AS_MCSTR(path));
+#endif
 }
 
 LocalStoreWorker::LocalStoreWorker(shared_ptr<Account> account) :
@@ -80,7 +102,8 @@ void LocalStoreWorker::run() {
         uint64_t wake = MailUtils::workerWakeGeneration();
         try {
             scan();
-            performRemoteTasks();
+            ingestQueuedBodies();
+            TaskProcessor { account, store, nullptr }.performRemoteForQueuedTasks();
             SharedDeltaStream()->endConnectionError(account->id());
         } catch (SyncException & ex) {
             exceptions::logCurrentExceptionWithStackTrace();
@@ -99,14 +122,22 @@ void LocalStoreWorker::run() {
     }
 }
 
+void LocalStoreWorker::queueBodiesToIngest(const vector<string> & messageIds) {
+    std::lock_guard<std::mutex> lock(bodiesMtx);
+    bodiesToIngest.insert(bodiesToIngest.end(), messageIds.begin(), messageIds.end());
+}
+
 vector<string> LocalStoreWorker::folderPathsOnDisk() {
     fs::path root = fs::u8path(rootPath());
     fs::create_directories(root);
 
+    // An unreadable directory (lost+found at the root of a drive) is left out rather than
+    // stopping every scan.
     vector<string> paths;
-    auto it = fs::recursive_directory_iterator(root);
+    auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied);
     for (auto end = fs::recursive_directory_iterator(); it != end; ++it) {
-        if (!it->is_directory()) {
+        std::error_code ec;
+        if (!it->is_directory(ec)) {
             continue;
         }
         if (isHidden(it->path())) {
@@ -131,7 +162,14 @@ shared_ptr<Folder> LocalStoreWorker::ensureFolder(const string & path) {
     }
     folder = make_shared<Folder>(id, account->id(), 0);
     folder->setPath(path);
-    folder->setRole(roleForLocalPath(path));
+
+    // One folder per role: a second "Sent" (say "sent" beside "Sent" on a case-sensitive
+    // disk) stays an ordinary folder.
+    string role = roleForLocalPath(path);
+    if (role != "" && store->find<Folder>(Query().equal("accountId", account->id()).equal("role", role))) {
+        role = "";
+    }
+    folder->setRole(role);
     folder->localStatus()[LS_SYNCED_MIN_UID] = 1;
     store->save(folder.get());
     logger->info("Local archive: added folder {}", path);
@@ -143,22 +181,22 @@ void LocalStoreWorker::scan() {
     vector<string> paths = folderPathsOnDisk();
     set<string> pathsOnDisk(paths.begin(), paths.end());
 
-    // Folders whose directories are gone: detach their messages, then remove them.
+    // Folders whose directories are gone. Their messages are kept as orphans until the end of
+    // the pass, so a directory that was renamed or moved keeps its messages (and their
+    // metadata) when its files are found under the new path.
     auto existing = store->findAll<Folder>(Query().equal("accountId", account->id()));
     for (auto & folder : existing) {
         if (pathsOnDisk.count(folder->path())) {
             continue;
         }
         logger->info("Local archive: folder {} is no longer on disk", folder->path());
-        processor->detachMessagesFromFolder(folder->id());
-        vector<string> placed;
-        {
-            MailStoreTransaction transaction{store, "localRemoveFolder"};
-            store->remove(folder.get());
-            placed = store->deletePlacementsForFolder(folder->id());
-            transaction.commit();
-        }
-        processor->refreshMessages(placed, UnplacedMessages::Remove, "localRemoveFolder");
+        string folderId = folder->id();
+        processor->refreshMessages(store->messageIdsWithPlacementsInFolder(folderId), UnplacedMessages::KeepAsOrphan,
+                                   "localRemoveFolder", [&](const vector<string> & chunk) {
+                                       store->deletePlacementsForFolder(folderId, chunk);
+                                       return chunk;
+                                   });
+        store->remove(folder.get());
     }
 
     for (auto & path : paths) {
@@ -166,8 +204,11 @@ void LocalStoreWorker::scan() {
         scanFolder(*folder);
     }
 
-    // Every folder was read in full above, so orphans from before this pass can go.
-    processor->sweepExpiredOrphans(passStartedAt, passStartedAt);
+    // Every folder was read in full above, so a message still without a copy now is gone from
+    // the disk: one that moved to another folder, even a renamed directory, was found there
+    // during this pass. (A file moved by hand into a folder this pass had already read is
+    // only found on the next one, as a new message.)
+    processor->sweepExpiredOrphans(time(0) + 1, passStartedAt);
 }
 
 void LocalStoreWorker::scanFolder(Folder & folder) {
@@ -177,9 +218,15 @@ void LocalStoreWorker::scanFolder(Folder & folder) {
     json & entries = index["messages"];
     bool indexChanged = false;
 
+    // A UID is never handed out twice, even if uidnext was edited down by hand.
+    uint32_t uidnext = index["uidnext"].get<uint32_t>();
+    for (auto & item : entries.items()) {
+        uidnext = max(uidnext, item.value()["uid"].get<uint32_t>() + 1);
+    }
+
     // Assign UIDs to new files in name order, so a fresh index numbers them predictably.
     vector<string> files;
-    for (auto & entry : fs::directory_iterator(dir)) {
+    for (auto & entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied)) {
         if (isMessageFile(entry)) {
             files.push_back(entry.path().filename().u8string());
         }
@@ -189,9 +236,8 @@ void LocalStoreWorker::scanFolder(Folder & folder) {
 
     for (auto & name : files) {
         if (!entries.count(name)) {
-            uint32_t uid = index["uidnext"].get<uint32_t>();
-            index["uidnext"] = uid + 1;
-            entries[name] = {{"uid", uid}, {"flags", DEFAULT_FLAGS}};
+            entries[name] = {{"uid", uidnext}, {"flags", DEFAULT_FLAGS}};
+            uidnext++;
             indexChanged = true;
         }
     }
@@ -203,8 +249,22 @@ void LocalStoreWorker::scanFolder(Folder & folder) {
             ++it;
         }
     }
+    if (index["uidnext"] != uidnext) {
+        index["uidnext"] = uidnext;
+        indexChanged = true;
+    }
     if (indexChanged) {
         writeIndex(dirPath, index);
+    }
+
+    // UIDs from a different index (a rebuilt or replaced one) may name other files than the
+    // ones the database placed at them. Drop every placement and place the files again:
+    // the messages are kept as orphans and found again under their new UIDs.
+    json & ls = folder.localStatus();
+    if (ls.count(LS_UIDVALIDITY) && ls[LS_UIDVALIDITY] != index["uidvalidity"]) {
+        logger->info("Local archive: index of {} was replaced, placing its files again", folder.path());
+        Query all = Query().equal("folderId", folder.id());
+        processor->deleteVanishedPlacements(folder, all);
     }
 
     map<uint32_t, MessageAttributes> local = store->fetchMessagesAttributesInRange(RangeMake(1, UINT64_MAX), folder);
@@ -237,37 +297,8 @@ void LocalStoreWorker::scanFolder(Folder & folder) {
                 continue;
             }
         }
-
-        string filePath = (dir / fs::u8path(item.key())).u8string();
-#ifdef _MSC_VER
-        wstring_convert<codecvt_utf8<wchar_t>, wchar_t> convert;
-        Data * data = Data::dataWithContentsOfFile(AS_WIDE_MCSTR(convert.from_bytes(filePath)));
-#else
-        Data * data = Data::dataWithContentsOfFile(AS_MCSTR(filePath));
-#endif
-        if (data == nullptr) {
-            logger->error("Local archive: could not read {}", filePath);
-            continue;
-        }
-        MessageParser * parser = MessageParser::messageParserWithData(data);
-        if (parser == nullptr) {
-            logger->error("Local archive: could not parse {}", filePath);
-            continue;
-        }
-
-        IMAPMessage * mMsg = new IMAPMessage();
-        mMsg->autorelease();
-        mMsg->setUid(uid);
-        mMsg->setFlags(flags);
-        mMsg->setOriginalFlags(flags);
-        mMsg->setSize(data->length());
-        mMsg->setHeader(parser->header());
-        mMsg->setMainPart(parser->mainPart());
-
-        auto message = processor->insertFallbackToUpdateMessage(mMsg, folder, time(0));
-        if (message && !known) {
-            processor->retrievedMessageBody(message.get(), parser);
-            ingested++;
+        if (ingestFile(folder, (dir / fs::u8path(item.key())).u8string(), uid, flags, !known)) {
+            ingested += known ? 0 : 1;
         }
     }
     if (ingested) {
@@ -277,7 +308,7 @@ void LocalStoreWorker::scanFolder(Folder & folder) {
     // The client reads these to show sync progress. A local folder is always complete.
     auto fresh = store->find<Folder>(Query().equal("id", folder.id()));
     if (fresh) {
-        json & ls = fresh->localStatus();
+        json & freshStatus = fresh->localStatus();
         size_t count = entries.size();
         json next = {
             {LS_BUSY, false},
@@ -289,13 +320,94 @@ void LocalStoreWorker::scanFolder(Folder & folder) {
         };
         bool changed = false;
         for (auto & item : next.items()) {
-            if (!ls.count(item.key()) || ls[item.key()] != item.value()) {
-                ls[item.key()] = item.value();
+            if (!freshStatus.count(item.key()) || freshStatus[item.key()] != item.value()) {
+                freshStatus[item.key()] = item.value();
                 changed = true;
             }
         }
         if (changed) {
             store->save(fresh.get());
+        }
+    }
+}
+
+bool LocalStoreWorker::ingestFile(Folder & folder, const string & filePath, uint32_t uid, MessageFlag flags, bool withBody) {
+    Data * data = readFile(filePath);
+    if (data == nullptr) {
+        logger->error("Local archive: could not read {}", filePath);
+        return false;
+    }
+    MessageParser * parser = MessageParser::messageParserWithData(data);
+    if (parser == nullptr) {
+        logger->error("Local archive: could not parse {}", filePath);
+        return false;
+    }
+
+    IMAPMessage * mMsg = new IMAPMessage();
+    mMsg->autorelease();
+    mMsg->setUid(uid);
+    mMsg->setFlags(flags);
+    mMsg->setOriginalFlags(flags);
+    mMsg->setSize(data->length());
+    mMsg->setHeader(parser->header());
+    mMsg->setMainPart(parser->mainPart());
+
+    auto message = processor->insertFallbackToUpdateMessage(mMsg, folder, time(0));
+    // A second copy of a message (the same mail in two folders, or saved twice) maps to the
+    // same row. Its body is stored already, and storing it again would add its text to the
+    // thread's search index a second time.
+    if (message && withBody && !hasBody(message->id())) {
+        processor->retrievedMessageBody(message.get(), parser);
+    }
+    return message != nullptr;
+}
+
+bool LocalStoreWorker::hasBody(const string & messageId) {
+    SQLite::Statement query(store->db(), "SELECT 1 FROM MessageBody WHERE id = ? AND value IS NOT NULL");
+    query.bind(1, messageId);
+    return query.executeStep();
+}
+
+// The client asks for a body it cannot find. Every body is stored on ingest, so the row is
+// missing one because storing it failed or the file was replaced: read the file again.
+void LocalStoreWorker::ingestQueuedBodies() {
+    vector<string> ids;
+    {
+        std::lock_guard<std::mutex> lock(bodiesMtx);
+        ids.swap(bodiesToIngest);
+    }
+    for (auto & id : ids) {
+        AutoreleasePool pool;
+        auto message = store->find<Message>(Query().equal("id", id));
+        if (!message || message->accountId() != account->id()) {
+            continue;
+        }
+        SQLite::Statement placements(store->db(), "SELECT folderId, remoteUID FROM MessageFolder WHERE messageId = ? AND remoteUID > 0");
+        placements.bind(1, id);
+        bool done = false;
+        while (!done && placements.executeStep()) {
+            auto folder = store->find<Folder>(Query().equal("id", placements.getColumn("folderId").getString()));
+            if (!folder) {
+                continue;
+            }
+            uint32_t uid = (uint32_t)placements.getColumn("remoteUID").getInt64();
+            fs::path dir = fs::u8path(rootPath()) / fs::u8path(folder->path());
+            json index = readIndex(dir.u8string());
+            for (auto & item : index["messages"].items()) {
+                if (item.value()["uid"].get<uint32_t>() != uid) {
+                    continue;
+                }
+                Data * data = readFile((dir / fs::u8path(item.key())).u8string());
+                MessageParser * parser = data ? MessageParser::messageParserWithData(data) : nullptr;
+                if (parser) {
+                    processor->retrievedMessageBody(message.get(), parser);
+                    done = true;
+                }
+                break;
+            }
+        }
+        if (!done) {
+            logger->error("Local archive: no readable file holds message {}", id);
         }
     }
 }
@@ -309,8 +421,8 @@ json LocalStoreWorker::readIndex(const string & dir) {
             in >> index;
         } catch (json::exception & ex) {
             // Keep the unreadable file for inspection rather than overwriting the only record
-            // of the folder's UIDs and flags. Starting over renumbers the messages, which the
-            // scan then treats as new copies of the same messages.
+            // of the folder's flags. The rebuilt index has a new uidvalidity, so the scan
+            // places the folder's files again under their new UIDs.
             fs::path bad = path;
             bad += ".corrupt-" + to_string(time(0));
             in.close();
@@ -329,41 +441,31 @@ json LocalStoreWorker::readIndex(const string & dir) {
     return index;
 }
 
-// Written to a temporary file, flushed and renamed over the old index, so a crash leaves
-// either the old index or the new one and never a partial file.
+// Written to a temporary file, synced to disk and renamed over the old index, so a crash or
+// power loss leaves either the old index or the new one and never a partial file.
 void LocalStoreWorker::writeIndex(const string & dir, json & index) {
     fs::path path = fs::u8path(dir) / fs::u8path(INDEX_FILENAME);
     fs::path tmp = path;
     tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        out << index.dump(1);
-        out.flush();
-        if (!out.good()) {
-            throw SyncException("local-archive-write", "Could not write " + tmp.u8string(), true);
-        }
+    string contents = index.dump(1);
+
+#ifdef _MSC_VER
+    FILE * out = _wfopen(tmp.wstring().c_str(), L"wb");
+#else
+    FILE * out = fopen(tmp.c_str(), "wb");
+#endif
+    if (out == nullptr) {
+        throw SyncException("local-archive-write", "Could not open " + tmp.u8string(), true);
+    }
+    bool ok = fwrite(contents.data(), 1, contents.size(), out) == contents.size() && fflush(out) == 0;
+#ifdef _MSC_VER
+    ok = ok && _commit(_fileno(out)) == 0;
+#else
+    ok = ok && fsync(fileno(out)) == 0;
+#endif
+    ok = (fclose(out) == 0) && ok;
+    if (!ok) {
+        throw SyncException("local-archive-write", "Could not write " + tmp.u8string(), true);
     }
     fs::rename(tmp, path);
-}
-
-void LocalStoreWorker::performRemoteTasks() {
-    TaskProcessor taskProcessor{account, store, nullptr};
-    taskProcessor.cleanupOldTasksAtRuntime();
-
-    SQLite::Statement statement(store->db(), "SELECT rowid, data FROM Task WHERE accountId = ? AND status = \"remote\" AND rowid > ?");
-    int rowid = -1;
-    vector<shared_ptr<Task>> tasks;
-    do {
-        tasks = {};
-        statement.bind(1, account->id());
-        statement.bind(2, rowid);
-        while (statement.executeStep()) {
-            tasks.push_back(make_shared<Task>(statement));
-            rowid = max(rowid, statement.getColumn("rowid").getInt());
-        }
-        statement.reset();
-        for (auto & task : tasks) {
-            taskProcessor.performRemote(task.get());
-        }
-    } while (tasks.size() > 0);
 }

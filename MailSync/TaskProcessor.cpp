@@ -915,6 +915,31 @@ void TaskProcessor::performLocal(Task * task) {
     store->save(task);
 }
 
+// Runs the remote phase of every task waiting for it, including tasks queued by the tasks
+// it runs (eg: A SendDraftTask queueing a SyncbackMetadataTask), which is why it pages by
+// rowid rather than reading the queue once.
+void TaskProcessor::performRemoteForQueuedTasks() {
+    // Ensure our pile of completed tasks doesn't grow unbounded
+    cleanupOldTasksAtRuntime();
+
+    int rowid = -1;
+    SQLite::Statement statement(store->db(), "SELECT rowid, data FROM Task WHERE accountId = ? AND status = \"remote\" AND rowid > ?");
+    vector<shared_ptr<Task>> tasks;
+    do {
+        tasks = {};
+        statement.bind(1, account->id());
+        statement.bind(2, rowid);
+        while (statement.executeStep()) {
+            tasks.push_back(make_shared<Task>(statement));
+            rowid = max(rowid, statement.getColumn("rowid").getInt());
+        }
+        statement.reset();
+        for (auto & task : tasks) {
+            performRemote(task.get());
+        }
+    } while (tasks.size() > 0);
+}
+
 // PerformRemote is run from the foreground worker
 
 void TaskProcessor::performRemote(Task * task) {

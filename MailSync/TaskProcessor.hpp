@@ -68,6 +68,7 @@ public:
     
     void performLocal(Task * task);
     void performRemote(Task * task);
+    void performRemoteForQueuedTasks();
     void cancel(string taskId);
     
 private:
