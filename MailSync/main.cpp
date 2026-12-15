@@ -10,6 +10,7 @@
 //
 
 #include <atomic>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <time.h>
@@ -38,16 +39,25 @@
 #include "MetadataExpirationWorker.hpp"
 #include "DAVWorker.hpp"
 #include "GoogleContactsWorker.hpp"
+#include "MicrosoftCalendarWorker.hpp"
+#include "MicrosoftContactsWorker.hpp"
+#include "SearchWorker.hpp"
 #include "SyncException.hpp"
 #include "Task.hpp"
 #include "TaskProcessor.hpp"
 #include "NetworkRequestUtils.hpp"
+#include "XOAuth2TokenManager.hpp"
 #include "ThreadUtils.h"
 #include "constants.h"
 #include "SPDLogExtensions.hpp"
+#include "date.h"
 
 #if defined(__linux__)
 #include "MailspringDynamicTidy.h"
+#endif
+
+#ifdef _WIN32
+#include <windows.h>
 #endif
 
 using namespace nlohmann;
@@ -61,11 +71,21 @@ shared_ptr<SyncWorker> bgWorker = nullptr;
 shared_ptr<SyncWorker> fgWorker = nullptr;
 shared_ptr<DAVWorker> davWorker = nullptr;
 shared_ptr<GoogleContactsWorker> contactsWorker = nullptr;
+shared_ptr<MicrosoftCalendarWorker> microsoftCalendarWorker = nullptr;
+shared_ptr<MicrosoftContactsWorker> microsoftContactsWorker = nullptr;
+shared_ptr<SearchWorker> searchWorker = nullptr;
 
 shared_ptr<MetadataWorker> metadataWorker = nullptr;
 shared_ptr<MetadataExpirationWorker> metadataExpirationWorker = nullptr;
 
 std::atomic<bool> bgWorkerShouldMarkAll{true};
+
+// Whether ICU reads the zone files shipped beside the binary (see useShippedZoneFiles).
+static bool shippedZoneFiles = false;
+
+static string zoneDataDescription() {
+    return SystemTimeZone::DataVersion() + (shippedZoneFiles ? " (shipped)" : " (platform's own)");
+}
 
 std::thread * fgThread = nullptr;
 std::thread * bgThread = nullptr;
@@ -83,7 +103,8 @@ public:
     }
 
     void log(void * sender, ConnectionLogType logType, Data * buffer) {
-        if (buffer) {
+        // Private entries are AUTH commands and credential payloads.
+        if (buffer && logType != ConnectionLogTypeSentPrivate) {
             accumulated = accumulated + buffer->stringWithCharset("UTF-8")->UTF8Characters();
         }
     }
@@ -141,14 +162,85 @@ const option::Descriptor usage[] =
     {0,0,0,0,0,0}
 };
 
+// Outlook.com intermittently answers AUTHENTICATE with NO for a valid XOAuth2 token: the
+// other worker's login with the same token can succeed a second earlier (forum thread 14606).
+// A rejected login is retried after each of these delays, with a fresh token for OAuth
+// accounts; the next rejection exits, and the client decides whether to relaunch.
+static const vector<int> LOGIN_REJECTED_RETRY_DELAYS { 30, 120 };
+
+// Rejections this far apart count as separate episodes. Counted by time rather than reset on
+// success because a wake makes the foreground worker return before it logs in.
+static const time_t LOGIN_REJECTED_EPISODE_GAP = 10 * 60;
+
+// A wake ends a retry wait early, since the network may be back, but not this soon after the
+// rejection. The client wakes every account on resume, on the `online` event and when another
+// account reconnects, and a burst of wakes would otherwise use up the attempts in seconds.
+static const int LOGIN_REJECTED_MIN_WAIT = 30;
+
+struct LoginRejections {
+    size_t count = 0;
+    time_t last = 0;
+};
+
+// Logs a refused login and returns the seconds to wait before retrying it, or -1 if the exception
+// should be handled as usual. A refusal coded UNAVAILABLE is rewritten in `ex` to ErrorConnection,
+// so the caller handles it as an unreachable server.
+static int handleLoginRejected(SyncException & ex, SyncWorker & worker, LoginRejections & rejections) {
+    if (ex.key != "ErrorAuthentication") {
+        return -1;
+    }
+    string code = worker.lastLoginResponseCode();
+    spdlog::get("logger")->error("-X Login rejected: {}{}", code == "" ? "" : "[" + code + "] ", worker.lastLoginResponse());
+
+    // RFC 5530 section 3: a subsystem the server needs is down, which is no verdict on the credentials.
+    // Dovecot sends it while its user database is unreachable (Foundry376/Mailspring#3103).
+    if (code == "UNAVAILABLE") {
+        worker.disconnect();
+        ex = SyncException(mailcore::ErrorConnection, ex.debuginfo);
+        return -1;
+    }
+
+    time_t now = time(0);
+    if (now - rejections.last > LOGIN_REJECTED_EPISODE_GAP) {
+        rejections.count = 0;
+    }
+    rejections.last = now;
+    if (rejections.count >= LOGIN_REJECTED_RETRY_DELAYS.size()) {
+        return -1;
+    }
+    // mailcore leaves the session connected after a NO, and servers close unauthenticated
+    // connections long before the retry.
+    worker.disconnect();
+    if (worker.account->refreshToken() != "") {
+        SharedXOAuth2TokenManager()->invalidateTokenForAccount(worker.account);
+    }
+    return LOGIN_REJECTED_RETRY_DELAYS[rejections.count++];
+}
+
+static void sleepBeforeRetryingLogin(int delay) {
+    spdlog::get("logger")->info("--sleeping {}s before retrying login", delay);
+    // Measured by wall clock so the wake the client sends on resume ends a wait the machine slept through.
+    time_t start = time(0);
+    do {
+        MailUtils::sleepWorkerUntilWakeOrSec(delay - (time(0) - start));
+    } while (time(0) - start < min(delay, LOGIN_REJECTED_MIN_WAIT));
+}
+
 void runForegroundSyncWorker() {
+    LoginRejections loginRejections;
     while(true) {
+        uint64_t wake = MailUtils::workerWakeGeneration();
         try {
             fgWorker->configure();
             fgWorker->idleCycleIteration();
             SharedDeltaStream()->endConnectionError(fgWorker->account->id());
         } catch (SyncException & ex) {
             exceptions::logCurrentExceptionWithStackTrace();
+            int retryDelay = handleLoginRejected(ex, *fgWorker, loginRejections);
+            if (retryDelay >= 0) {
+                sleepBeforeRetryingLogin(retryDelay);
+                continue;
+            }
             if (!ex.isRetryable()) {
                 abort();
             }
@@ -156,7 +248,9 @@ void runForegroundSyncWorker() {
                 SharedDeltaStream()->beginConnectionError(fgWorker->account->id());
             }
             spdlog::get("logger")->info("--sleeping");
-            MailUtils::sleepWorkerUntilWakeOrSec(120);
+            SharedDeltaStream()->emitWorkerState("foreground", {{"state", "sleeping"}, {"error", true}});
+            MailUtils::sleepWorkerUntilWakeOrSec(120, wake);
+            SharedDeltaStream()->emitWorkerState("foreground", {{"state", "busy"}});
         } catch (...) {
             exceptions::logCurrentExceptionWithStackTrace();
             abort();
@@ -166,12 +260,16 @@ void runForegroundSyncWorker() {
 
 void runBackgroundSyncWorker() {
     bool started = false;
+    LoginRejections loginRejections;
     
     // wait a few seconds before launching. This avoids database locking caused by many
     // sync workers all trying to open several sqlite references at once.
     MailUtils::sleepWorkerUntilWakeOrSec(bgWorker->account->startDelay());
 
     while(true) {
+        uint64_t wake = MailUtils::workerWakeGeneration();
+        bool failed = false;
+        SharedDeltaStream()->emitWorkerState("background", {{"state", "running"}, {"wake", wake}});
         try {
             bgWorker->configure();
             
@@ -183,6 +281,8 @@ void runBackgroundSyncWorker() {
             }
 
             if (!started) {
+                // Before the foreground worker, which also fetches bodies, starts below.
+                bgWorker->releaseUnattemptedBodyFetches();
                 bgWorker->syncFoldersAndLabels();
                 SharedDeltaStream()->endConnectionError(bgWorker->account->id());
 
@@ -210,6 +310,11 @@ void runBackgroundSyncWorker() {
 
         } catch (SyncException & ex) {
             exceptions::logCurrentExceptionWithStackTrace();
+            int retryDelay = handleLoginRejected(ex, *bgWorker, loginRejections);
+            if (retryDelay >= 0) {
+                sleepBeforeRetryingLogin(retryDelay);
+                continue;
+            }
             if (!ex.isRetryable()) {
                 abort();
             }
@@ -217,11 +322,54 @@ void runBackgroundSyncWorker() {
                 SharedDeltaStream()->beginConnectionError(bgWorker->account->id());
             }
             spdlog::get("logger")->info("--sleeping");
+            failed = true;
         } catch (...) {
             exceptions::logCurrentExceptionWithStackTrace();
             abort();
         }
-        MailUtils::sleepWorkerUntilWakeOrSec(120);
+        SharedDeltaStream()->emitWorkerState("background", {{"state", "sleeping"}, {"wake", wake}, {"error", failed}});
+        MailUtils::sleepWorkerUntilWakeOrSec(120, wake);
+    }
+}
+
+// Graph contacts take their own token, so a contacts consent the account lacks (or an admin
+// revoked) stops contact sync alone. Thrown on, runCalContactsSyncWorker would read the refusal
+// as a failed sign-in and stop Graph calendar sync with it.
+void runMicrosoftContactsWorker() {
+    try {
+        microsoftContactsWorker->run();
+    } catch (SyncException & ex) {
+        if (ex.isOffline()) {
+            throw;
+        }
+        spdlog::get("logger")->warn("-X Microsoft contact sync failed: {} {}", ex.key, ex.debuginfo);
+        if (!ex.isRetryable()) {
+            spdlog::get("logger")->info("Stopping Microsoft contact sync for this session.");
+            microsoftContactsWorker = nullptr;
+        }
+    }
+}
+
+// A contacts failure must not cost the pass its calendar sync. A CardDAV server that refuses
+// part of the account (a 401/403 on its root PROPFIND or a directory address book) would
+// otherwise read as a failed sign-in in runCalContactsSyncWorker and stop calendar sync for
+// the session. Contacts are retried on the contact cadence; offline and Google quota errors
+// still go to the loop, whose handling covers calendar sync as well.
+void runContactsWorkers() {
+    try {
+        if (contactsWorker) {
+            contactsWorker->run();
+        }
+        if (microsoftContactsWorker) {
+            runMicrosoftContactsWorker();
+        }
+        davWorker->runContacts();
+    } catch (SyncException & ex) {
+        if (ex.isOffline() || ex.debuginfo.find("dailyLimitExceeded") != string::npos) {
+            throw;
+        }
+        exceptions::logCurrentExceptionWithStackTrace();
+        spdlog::get("logger")->warn("-X Contact sync failed; retrying on the contact cadence: {} {}", ex.key, ex.debuginfo);
     }
 }
 
@@ -232,16 +380,35 @@ void runCalContactsSyncWorker() {
     std::this_thread::sleep_for(std::chrono::seconds(15 + davWorker->account->startDelay()));
 
     // BG Note: This process does not use MailUtils::sleepWorkerUntilWakeOrSec(), which means
-    // cal + contact sync runs every 15 minutes regardless of how often you slam on the Sync Mail
-    // icon. I am trying to narrow down why we are hitting the Google Calendar + People API limits
-    // so quickly (in almost exactly 8 hours after the 2AM reset each day).
+    // cal + contact sync runs on a fixed cadence regardless of how often you slam on the Sync
+    // Mail icon. I am trying to narrow down why we are hitting the Google Calendar + People API
+    // limits so quickly (in almost exactly 8 hours after the 2AM reset each day).
 
-    while(true) {
+    // An unchanged calendar costs one PROPFIND (runCalendars() compares ctags first); every Gmail
+    // contact pass spends People API quota. Servers without ctag re-list every calendar per pass.
+    const auto calendarInterval = std::chrono::minutes(15);
+    const auto contactInterval = std::chrono::minutes(75);
+
+    // Due by elapsed time, since a pass can end in one of the long sleeps below. A failed
+    // contact pass counts as run, so a failing server is retried on the contact cadence.
+    bool contactsEverSynced = false;
+    auto lastContactSync = std::chrono::steady_clock::now();
+
+    for (unsigned long pass = 1; ; pass++) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool syncContacts = !contactsEverSynced || now - lastContactSync >= contactInterval;
+        spdlog::get("logger")->info("Calendar sync pass {}{}", pass, syncContacts ? ", with contacts" : "");
         try {
-            if (contactsWorker) {
-                contactsWorker->run();
+            if (syncContacts) {
+                contactsEverSynced = true;
+                lastContactSync = now;
+                runContactsWorkers();
             }
-            davWorker->run();
+            if (microsoftCalendarWorker) {
+                microsoftCalendarWorker->run();
+            } else {
+                davWorker->runCalendars();
+            }
         } catch (SyncException & ex) {
             exceptions::logCurrentExceptionWithStackTrace();
 
@@ -273,12 +440,25 @@ void runCalContactsSyncWorker() {
             return;
             // abort();
         }
-        std::this_thread::sleep_for(std::chrono::minutes(45));
+        std::this_thread::sleep_for(calendarInterval);
     }
 }
 
 
-int runTestAuth(shared_ptr<Account> account) {
+// A certificate that failed validation, for the client to show the user. Accepting it stores
+// `sha256` in the account's settings as <service>_certificate_sha256.
+static json _rejectedCertificate(string service, string host, unsigned int port, Array * chain) {
+    json certificate = {{"service", service}, {"host", host}, {"port", port}, {"sha256", ""}, {"chain", json::array()}};
+    for (unsigned int i = 0; chain != nullptr && i < chain->count(); i ++) {
+        certificate["chain"].push_back(((Data *) chain->objectAtIndex(i))->base64String()->UTF8Characters());
+    }
+    if (chain != nullptr && chain->count() > 0) {
+        certificate["sha256"] = MailUtils::certificateSHA256((Data *) chain->objectAtIndex(0));
+    }
+    return certificate;
+}
+
+int runTestAuth(shared_ptr<Account> account, string & errorService) {
     AutoreleasePool pool;
 
     // Enable very detailed mailcore logging and redirect the messages to our accumulator log
@@ -293,17 +473,38 @@ int runTestAuth(shared_ptr<Account> account) {
     Array * folders;
     ErrorCode err = ErrorNone;
     Address * from = Address::addressWithMailbox(AS_MCSTR(account->emailAddress()));
-    string errorService = "imap";
+    string tlsAdvice = "";
+    json certificates = json::array();
     string containerFolderPath = account->containerFolder();
     string mainPrefix = "";
     
     
     // imap
+    errorService = "imap";
     alogger.log("----------IMAP----------\n");
     MailUtils::configureSessionForAccount(session, account);
     session.setConnectionLogger(&alogger);
     session.connect(&err);
     if (err != ErrorNone) {
+        tlsAdvice = MailUtils::tlsFailureAdvice(err, session);
+        if (tlsAdvice != "") {
+            alogger.log("\n\n" + tlsAdvice + "\n");
+        }
+        if (err == ErrorCertificate) {
+            certificates.push_back(_rejectedCertificate("imap", account->IMAPHost(), account->IMAPPort(), session.lastCertificateChain()));
+            // Check SMTP's certificate too, so the user reviews both at once. connect() stops
+            // after the certificate check and EHLO, before any credentials are sent.
+            if (!account->sendsViaGraph()) {
+                ErrorCode smtpErr = ErrorNone;
+                alogger.log("\n\n----------SMTP CERTIFICATE----------\n");
+                MailUtils::configureSessionForAccount(smtp, account);
+                smtp.setConnectionLogger(&alogger);
+                smtp.connect(&smtpErr);
+                if (smtpErr == ErrorCertificate) {
+                    certificates.push_back(_rejectedCertificate("smtp", account->SMTPHost(), account->SMTPPort(), smtp.lastCertificateChain()));
+                }
+            }
+        }
         goto done;
     }
     folders = session.fetchAllFolders(&err);
@@ -335,6 +536,37 @@ int runTestAuth(shared_ptr<Account> account) {
         goto done;
     }
 
+    if (account->sendsViaGraph()) {
+        // Mail goes out through Graph, so SMTP AUTH (often disabled on Exchange Online) is never
+        // exercised. Reading Sent Items proves the token carries the Graph mail scopes; Mail.Send
+        // itself cannot be checked without sending.
+        alogger.log("\n\n----------MICROSOFT GRAPH----------\n");
+        errorService = "microsoft graph";
+        XOAuth2Parts parts;
+        for (int attempt = 0; ; attempt ++) {
+            try {
+                parts = SharedXOAuth2TokenManager()->partsForAccount(account, OAuthTokenAudience::MicrosoftGraphMail);
+                break;
+            } catch (SyncException & ex) {
+                // Azure AD can answer AADSTS65001 for a few seconds after the user granted the
+                // Graph scopes, until the consent replicates (work tenant, 2026-10-22).
+                if (attempt >= 4 || ex.debuginfo.find("AADSTS65001") == string::npos) {
+                    throw;
+                }
+                alogger.log("Microsoft has not finished recording consent (AADSTS65001), retrying in 5s.\n");
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+            }
+        }
+        GraphResponse failure;
+        if (GraphSentItemsId(parts.accessToken, &failure).empty()) {
+            alogger.log("Reading Sent Items returned HTTP " + to_string(failure.status) + ": " + GraphErrorDescription(failure) + "\n");
+            err = (failure.status == 401 || failure.status == 403) ? ErrorAuthentication : ErrorConnection;
+        } else {
+            alogger.log("Sent Items is readable through Microsoft Graph.\n");
+        }
+        goto done;
+    }
+
     // smtp
     alogger.log("\n\n----------SMTP----------\n");
     errorService = "smtp";
@@ -350,6 +582,13 @@ int runTestAuth(shared_ptr<Account> account) {
         smtp.checkAccount(from, &err);
     }
     if (err != ErrorNone) {
+        tlsAdvice = MailUtils::tlsFailureAdvice(err, smtp);
+        if (tlsAdvice != "") {
+            alogger.log("\n\n" + tlsAdvice + "\n");
+        }
+        if (err == ErrorCertificate) {
+            certificates.push_back(_rejectedCertificate("smtp", account->SMTPHost(), account->SMTPPort(), smtp.lastCertificateChain()));
+        }
         alogger.log("\n\nSASL_PATH: " + MailUtils::getEnvUTF8("SASL_PATH"));
 
         if (smtp.lastSMTPResponse()) {
@@ -381,9 +620,56 @@ done:
         return 0;
     } else {
         resp["error"] = ErrorCodeToTypeMap.count(err) ? ErrorCodeToTypeMap[err] : "Unknown";
+        if (tlsAdvice != "") {
+            resp["error_advice"] = tlsAdvice;
+        }
+        if (!certificates.empty()) {
+            resp["certificates"] = certificates;
+        }
         cout << resp.dump();
         return 1;
     }
+}
+
+// An exception out of runTestAuth reaches the terminate handler and aborts, leaving the
+// client no JSON and nothing to report but the exit code. The OAuth token refresh does
+// this routinely: a revoked refresh token is answered with 400, and an offline or
+// captive-portal machine fails the request outright. Neither is a crash, so report them
+// the way a bad password or unreachable host is already reported. error_offline carries
+// the isOffline() flag the client used to recover from the crash dump.
+int runTestAuthReportingExceptions(shared_ptr<Account> account) {
+    string errorService = "imap";
+    string error = "";
+    bool offline = false;
+
+    try {
+        return runTestAuth(account, errorService);
+    } catch (SyncException & ex) {
+        // isRetryable() already separates a network problem from refused credentials, and
+        // those are the two codes the client has localized strings for.
+        error = ex.isRetryable() ? "ErrorConnection" : "ErrorAuthentication";
+        offline = ex.isOffline();
+        alogger.log("\n\n" + ex.key + ": " + ex.debuginfo + "\n");
+    } catch (std::exception & ex) {
+        // Unclassified, so pass it through unrecognized and let the client report it.
+        error = ex.what();
+    } catch (...) {
+        error = "Unknown error";
+    }
+
+    if (error == "") {
+        error = "Unknown error"; // never hand the client a blank message
+    }
+
+    json resp = {
+        {"error", error},
+        {"error_service", errorService},
+        {"error_offline", offline},
+        {"log", alogger.accumulated},
+        {"account", nullptr}
+    };
+    cout << resp.dump();
+    return 1;
 }
 
 int runSingleFunctionAndExit(std::function<void()> fn) {
@@ -413,6 +699,8 @@ int runInstallCheck() {
         {"imap_check", nullptr},
         {"smtp_check", nullptr},
         {"tidy_check", nullptr},
+        {"legacy_tls_check", nullptr},
+        {"tz_check", nullptr},
         {"log", nullptr}
     };
 
@@ -544,6 +832,52 @@ int runInstallCheck() {
         resp["smtp_check"] = {{"success", true}};
     }
 
+    // Step 3b: Check TLS against a server that still uses legacy encryption.
+    // imap.shaw.ca offers a DH group that modern OpenSSL rejects ("dh key too
+    // small") while Apple's Security.framework accepts it, which is why the
+    // account works on macOS and fails on Windows and Linux. This exercises the
+    // compatibility fallback in IMAPSession::connect and reports the level it
+    // settled on, so a server needing the obsolete tier is visible rather than
+    // silently absorbed.
+    string legacyTLSError = "";
+    alogger.log("\n\n----------LEGACY TLS----------\n");
+    try {
+        IMAPSession session;
+        session.setHostname(MCSTR("imap.shaw.ca"));
+        session.setPort(993);
+        session.setConnectionType(ConnectionType::ConnectionTypeTLS);
+        session.setConnectionLogger(&alogger);
+        // Exercise the whole ladder. Real accounts only reach the obsolete tier
+        // when the user has enabled "Allow insecure SSL".
+        session.setObsoleteTLSAllowed(true);
+
+        ErrorCode err = ErrorNone;
+        session.connect(&err);
+
+        int level = session.tlsCompatibilityLevel();
+
+        if (err == ErrorNone || err == ErrorAuthentication || err == ErrorAuthenticationRequired) {
+            alogger.log("\nConnected at TLS compatibility level " + to_string(level) + "\n");
+            resp["legacy_tls_check"] = {{"success", true}, {"compatibility_level", level}};
+        } else if (session.lastTLSErrorDescription() != NULL) {
+            // The handshake itself was rejected at every level - the fallback
+            // is not doing its job. That is the regression this check catches.
+            legacyTLSError = string("TLS handshake rejected: ") + session.lastTLSErrorDescription()->UTF8Characters();
+        } else {
+            // Unreachable, refused or timed out. That is the server or the
+            // network rather than our TLS configuration, so don't fail here.
+            alogger.log("\nimap.shaw.ca unreachable, skipping legacy TLS check\n");
+            resp["legacy_tls_check"] = {{"skipped", "host unreachable"}};
+        }
+        session.disconnect();
+    } catch (std::exception & ex) {
+        legacyTLSError = ex.what();
+    }
+
+    if (legacyTLSError != "") {
+        resp["legacy_tls_check"] = {{"error", legacyTLSError}};
+    }
+
     // Step 4: Check libtidy by actually processing HTML (Linux only)
     string tidyError = "";
 #if defined(__linux__)
@@ -604,8 +938,27 @@ int runInstallCheck() {
         resp["tidy_check"] = {{"success", true}};
     }
 
+    // Step 5: Check the time zone data is current. Mexico City dropped DST in October 2022, so
+    // noon on 1 July 2026 there is UTC-06:00 only in tzdata 2022f or later.
+    string tzError = "";
+    string tzVersion = SystemTimeZone::DataVersion();
+    auto mexicoCity = SystemTimeZone::Named("America/Mexico_City");
+    Date july;
+    july = string("20260701T120000");
+    int offset = 0;
+    if (!mexicoCity || !mexicoCity->OffsetForWallClock(july.WallClockSeconds(), offset)) {
+        tzError = "America/Mexico_City is not in the time zone data";
+    } else if (offset != -6 * 3600) {
+        tzError = "time zone data " + tzVersion + " predates Mexico's 2022 change (offset " + to_string(offset) + ")";
+    }
+    if (tzError != "") {
+        resp["tz_check"] = {{"error", tzError}, {"version", tzVersion}, {"shipped", shippedZoneFiles}};
+    } else {
+        resp["tz_check"] = {{"success", true}, {"version", tzVersion}, {"shipped", shippedZoneFiles}};
+    }
+
     // Determine overall success
-    bool success = (httpError == "" && imapError == "" && smtpError == "" && tidyError == "");
+    bool success = (httpError == "" && imapError == "" && smtpError == "" && tidyError == "" && legacyTLSError == "" && tzError == "");
     if (!success) {
         resp["error"] = "One or more checks failed";
     }
@@ -617,6 +970,20 @@ int runInstallCheck() {
     return success ? 0 : 1;
 }
 
+// Reports that `count` stdin commands of this type have been handled, interrupting the
+// foreground first when it has remote work to pick up. That report is written under idleMtx,
+// so it precedes the foreground's next idle event. See DeltaStream::emitWorkerState.
+static void finishCommands(const string & type, int count, bool interruptForeground) {
+    auto emit = [&](bool interrupted) {
+        SharedDeltaStream()->emitWorkerState("main", {{"handled", type}, {"count", count}, {"interrupted", interrupted}, {"wake", MailUtils::workerWakeGeneration()}});
+    };
+    if (interruptForeground && fgWorker) {
+        fgWorker->idleInterrupt([&] { emit(true); });
+    } else {
+        emit(false);
+    }
+}
+
 void runListenOnMainThread(shared_ptr<Account> account) {
     MailStore store;
     TaskProcessor processor{account, &store, nullptr};
@@ -624,6 +991,8 @@ void runListenOnMainThread(shared_ptr<Account> account) {
     store.setStreamDelay(5);
 
     time_t lostCINAt = 0;
+    map<string, int> handledCounts;
+    static atomic<int> tasksPerformedLocally { 0 };
 
     processor.cleanupTasksAfterLaunch();
     
@@ -658,11 +1027,13 @@ void runListenOnMainThread(shared_ptr<Account> account) {
 
         try {
             string type = packet.count("type") ? packet["type"].get<string>() : "";
+            bool interruptForeground = false;
 
             if (type == "queue-task") {
                 packet["task"]["v"] = 0;
                 Task task{packet["task"]};
                 processor.performLocal(&task);
+                tasksPerformedLocally += 1;
         
                 // interrupt the foreground sync worker to do the remote part of the task. We wait a short time
                 // because we want tasks queued back to back to run ASAP and not fight for locks with remote
@@ -673,10 +1044,10 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                 if (queuedForegroundWake.compare_exchange_strong(expected, true)) {
                     std::thread([]() {
                         std::this_thread::sleep_for(chrono::milliseconds(300));
-                        if (fgWorker) {
-                            fgWorker->idleInterrupt();
-                        }
+                        // Cleared before the interrupt: a task whose local phase finishes after this
+                        // point queues its own interrupt rather than relying on one already delivered.
                         queuedForegroundWake = false;
+                        finishCommands("queue-task", tasksPerformedLocally, true);
                     }).detach();
                 }
             }
@@ -700,7 +1071,7 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                 // interrupt the foreground worker's IDLE call, because our network
                 // connection may have been reset and it'll sit for a while otherwise
                 // and wake-workers is called when waking from sleep
-                if (fgWorker) fgWorker->idleInterrupt();
+                interruptForeground = true;
             }
 
             if (type == "need-bodies") {
@@ -710,20 +1081,51 @@ void runListenOnMainThread(shared_ptr<Account> account) {
                     ids.push_back(id.get<string>());
                 }
                 if (fgWorker) fgWorker->idleQueueBodiesToSync(ids);
-                if (fgWorker) fgWorker->idleInterrupt();
+                interruptForeground = true;
             }
 
             if (type == "sync-calendar") {
-                static atomic<bool> runningCalendarSync { false };
-                bool expected = false;
-                if (runningCalendarSync.compare_exchange_strong(expected, true)) {
+                // Requests not yet served. One arriving during a pass may follow a write the pass
+                // listed too early to see, so it earns one more pass, shared with any others.
+                static atomic<int> calendarSyncRequests { 0 };
+                if (calendarSyncRequests++ == 0) {
                     std::thread([account]() {
                         SetThreadName("calendar");
-                        auto worker = DAVWorker(account);
-                        worker.run();
-                        runningCalendarSync = false;
+                        int served;
+                        do {
+                            served = calendarSyncRequests;
+                            try {
+                                // Calendars only: contact sync spends a separate, scarcer API
+                                // quota and has no ctag early-out, so it keeps its own cadence
+                                // rather than riding every manual calendar refresh.
+                                if (account->syncsCalendarsViaGraph()) {
+                                    MicrosoftCalendarWorker(account).run();
+                                } else {
+                                    DAVWorker(account).runCalendars();
+                                }
+                            } catch (...) {
+                                // A refresh failing must not take the process down; the periodic
+                                // worker retries on its own schedule.
+                                exceptions::logCurrentExceptionWithStackTrace();
+                            }
+                        } while ((calendarSyncRequests -= served) > 0);
                     }).detach();
                 }
+            }
+
+            if (type == "search-remote") {
+                if (!searchWorker) {
+                    searchWorker = make_shared<SearchWorker>(account);
+                    std::thread([]() {
+                        SetThreadName("search");
+                        searchWorker->run();
+                    }).detach();
+                }
+                searchWorker->enqueue(packet);
+            }
+
+            if (type == "search-remote-cancel" && searchWorker) {
+                searchWorker->cancel(SearchWorker::searchIdOf(packet));
             }
 
             if (type == "test-crash") {
@@ -732,6 +1134,9 @@ void runListenOnMainThread(shared_ptr<Account> account) {
             if (type == "test-segfault") {
                 raise(SIGSEGV);
             }
+            if (type != "" && type != "queue-task") {
+                finishCommands(type, ++handledCounts[type], interruptForeground);
+            }
         } catch (...) {
             exceptions::logCurrentExceptionWithStackTrace();
             abort();
@@ -739,8 +1144,65 @@ void runListenOnMainThread(shared_ptr<Account> account) {
     }
 }
 
+/*
+ The directory holding the running binary, in a form ICU can open. On Windows ICU opens data
+ files with CreateFileA (umapfile.cpp), which reads a path in the ANSI code page, and argv[0]
+ has already lost any character outside it, as under a profile named in another script. The
+ directory's short (8.3) path is ASCII wherever the volume keeps short names.
+*/
+static string executableDirectory(const string & argv0) {
+#ifdef _WIN32
+    wchar_t path[4 * MAX_PATH];
+    DWORD length = GetModuleFileNameW(nullptr, path, 4 * MAX_PATH);
+    if (length > 0 && length < 4 * MAX_PATH) {
+        wstring directory(path, length);
+        directory = directory.substr(0, directory.find_last_of(L"\\/"));
+        wchar_t shortPath[4 * MAX_PATH];
+        DWORD shortLength = GetShortPathNameW(directory.c_str(), shortPath, 4 * MAX_PATH);
+        const wchar_t * chosen = (shortLength > 0 && shortLength < 4 * MAX_PATH) ? shortPath : directory.c_str();
+        BOOL lossy = FALSE;
+        int bytes = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, chosen, -1, nullptr, 0, nullptr, &lossy);
+        if (bytes > 1 && !lossy) {
+            string narrow(bytes - 1, '\0');
+            WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, chosen, -1, &narrow[0], bytes, nullptr, nullptr);
+            return narrow;
+        }
+    }
+#endif
+    size_t separator = argv0.find_last_of("/\\");
+    return separator == string::npos ? "." : argv0.substr(0, separator);
+}
+
+/*
+ Points ICU at the zone files shipped in icu-tzdata/ beside the binary, so every platform reads
+ the same, current tzdata. Without them the static ICU 70 linked on Linux reads 2021a3, where
+ Mexico City still observes DST, unless the distro's tzdata ships /usr/share/zoneinfo-icu as
+ Ubuntu's does; vcpkg's ICU reads its release's and macOS's libicucore the OS's.
+ ICU_TIMEZONE_FILES_DIR, when set, is left to choose. Returns whether the shipped files are used.
+*/
+static bool useShippedZoneFiles(const string & argv0) {
+    if (getenv("ICU_TIMEZONE_FILES_DIR")) {
+        return false;
+    }
+    string directory = executableDirectory(argv0) + "/icu-tzdata";
+    if (!ifstream(directory + "/zoneinfo64.res").good()) {
+        return false;
+    }
+    SystemTimeZone::UseZoneFilesIn(directory);
+    return true;
+}
+
 int main(int argc, const char * argv[]) {
     SetThreadName("main");
+    shippedZoneFiles = useShippedZoneFiles(argv[0]);
+#ifndef _WIN32
+    // A write to a connection the server has closed raises SIGPIPE on Linux, which kills the
+    // process: a LOGOUT sent after a rejected login once the server dropped the connection
+    // did exactly that (search-remote-failures). libetpan sets SO_NOSIGPIPE only where the
+    // socket option exists (connect.c), and the error path is EPIPE / a stream error.
+    // Windows has no SIGPIPE: a send on a closed socket fails with an error code.
+    signal(SIGPIPE, SIG_IGN);
+#endif
 
     // indicate we use cout, not stdout
     std::cout.sync_with_stdio(false);
@@ -919,11 +1381,12 @@ string exectuablePath = argv[0];
     curl_global_init(CURL_GLOBAL_ALL);
 
     if (mode == "test") {
-        return runTestAuth(account);
+        return runTestAuthReportingExceptions(account);
     }
 
     if (mode == "sync") {
         spdlog::get("logger")->info("------------- Starting Sync ({}) ---------------", account->emailAddress());
+        spdlog::get("logger")->info("- Time zone data {}", zoneDataDescription());
 
         fgThread = nullptr; // started after background iteration
         bgThread = new std::thread([&]() {
@@ -935,6 +1398,12 @@ string exectuablePath = argv[0];
             SetThreadName("calContacts");
             if (account->provider() == "gmail") {
                 contactsWorker = make_shared<GoogleContactsWorker>(account);
+            }
+            if (account->syncsCalendarsViaGraph()) {
+                microsoftCalendarWorker = make_shared<MicrosoftCalendarWorker>(account);
+            }
+            if (account->syncsContactsViaGraph()) {
+                microsoftContactsWorker = make_shared<MicrosoftContactsWorker>(account);
             }
             davWorker = make_shared<DAVWorker>(account);
             runCalContactsSyncWorker();

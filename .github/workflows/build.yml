@@ -5,9 +5,6 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
-  create:
-    tags:
-      - '*'
 
 jobs:
   build:
@@ -29,11 +26,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
+      # Only builds of master are signed, and those are exactly the builds uploaded to S3 below.
       - name: Set up codesigning (MacOS)
-        if: runner.os == 'macOS' # && (github.ref == 'refs/heads/master')
-        uses: apple-actions/import-codesign-certs@v3
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/master'
+        uses: apple-actions/import-codesign-certs@v7
         with:
           p12-file-base64: ${{ secrets.APPLE_CODESIGN_P12 }}
           p12-password: ${{ secrets.APPLE_CODESIGN_KEY_PASSWORD }}
@@ -66,6 +64,12 @@ jobs:
 
       - name: Run build script
         run: ./build.sh
+        env:
+          SIGN_BUILD: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Unit tests (Linux)
+        if: runner.os == 'Linux'
+        run: make vcard_test graph_ics_test tz_test icalendar_test && ./vcard_test && ./graph_ics_test && ./tz_test Vendor/icu-tzdata && ./icalendar_test
 
       - name: Verify universal binary architectures (macOS)
         if: runner.os == 'macOS'
@@ -95,6 +99,7 @@ jobs:
           # Create a directory with 'mailspring' in the path (required by branding check)
           mkdir -p /tmp/mailspring
           cp ../app/mailsync /tmp/mailspring/mailsync
+          cp -R ../app/icu-tzdata /tmp/mailspring/icu-tzdata
           chmod +x /tmp/mailspring/mailsync
 
           # Run install-check to verify SSL/TLS connectivity
@@ -111,9 +116,95 @@ jobs:
             echo "✓ mailsync install-check passed on macOS"
           fi
 
+      # A local CA trusted and then denied in the System keychain, like a self-hosted CalDAV
+      # server: HTTPS through libcurl and NetworkRequestUtils' SecTrust check (install-check
+      # sends its request to $IDENTITY_SERVER/ping), and IMAP and SMTP through mailcore's.
+      - name: Certificate checks (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        run: |
+          set -e
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          check() { # url expect(accept|reject)
+            out=$(CONFIG_DIR_PATH=/tmp IDENTITY_SERVER="$1" /tmp/mailspring/mailsync --mode install-check 2>/dev/null | grep -o '"http_check":{[^}]*}' || true)
+            if [[ "$out" == *status_code* ]]; then got=accept; else got=reject; fi
+            if [[ "$got" == "$2" ]]; then echo "OK   $1 $out"; else echo "FAIL $1 expected $2: $out"; return 1; fi
+          }
+          e2e() { python3 test/certificates/mailsync_cert_e2e.py --mailsync /tmp/mailspring/mailsync --ca-dir "$ca" "$@"; }
+
+          ca=$(mktemp -d)
+          bash test/certificates/make_local_ca.sh "$ca"
+          python3 -c "
+          import http.server, ssl
+          srv = http.server.HTTPServer(('127.0.0.1', 8443), http.server.SimpleHTTPRequestHandler)
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain('$ca/chain.pem', '$ca/leaf.key')
+          srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+          srv.serve_forever()" &
+          server=$!
+          sleep 2
+
+          check https://127.0.0.1:8443 reject
+          e2e --host 127.0.0.1 --expect reject
+          e2e --host 127.0.0.1 --expect accept --accept leaf   # untrusted, but the user accepted it
+          e2e --host 127.0.0.1 --expect reject --accept other  # the server's certificate changed
+          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$ca/root.crt"
+          check https://127.0.0.1:8443 accept
+          e2e --host 127.0.0.1 --expect accept
+          e2e --host 127.0.0.1 --expect accept --tls smtp
+          e2e --host localhost --expect reject
+          e2e --host localhost --expect accept --accept leaf   # wrong name, but the user accepted it
+          sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "$ca/int.crt"
+          check https://127.0.0.1:8443 reject
+          e2e --host 127.0.0.1 --expect reject
+          # No trust-settings cleanup: remove-trusted-cert waits for interactive authorization,
+          # and the runner is discarded after the job.
+          kill $server
+
+      # mailcore validates IMAP and SMTP certificates against the system CA bundle with OpenSSL;
+      # the hostname must match the leaf's subjectAltNames, as on macOS and Windows.
+      - name: Certificate checks (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          set -e
+          mkdir -p /tmp/mailspring
+          tar -xzf ../app/dist/mailsync.tar.gz -C /tmp/mailspring
+          e2e() { python3 test/certificates/mailsync_cert_e2e.py --mailsync /tmp/mailspring/mailsync --ca-dir "$ca" "$@"; }
+
+          ca=$(mktemp -d)
+          bash test/certificates/make_local_ca.sh "$ca"
+
+          e2e --host 127.0.0.1 --expect reject
+          e2e --host 127.0.0.1 --expect accept --accept leaf   # untrusted, but the user accepted it
+          e2e --host 127.0.0.1 --expect reject --accept other  # the server's certificate changed
+          sudo cp "$ca/root.crt" /usr/local/share/ca-certificates/mailspring-test-root.crt
+          sudo update-ca-certificates > /dev/null
+          e2e --host 127.0.0.1 --expect accept
+          e2e --host 127.0.0.1 --expect accept --tls smtp
+          e2e --host localhost --expect reject
+          e2e --host localhost --expect reject --tls smtp
+          # glibc doesn't resolve a trailing-dot name from /etc/hosts on every Ubuntu, so it is an alias.
+          echo "127.0.0.1 mailspring-test.invalid mailspring-test.invalid." | sudo tee -a /etc/hosts > /dev/null
+          e2e --host mailspring-test.invalid --expect accept
+          e2e --host mailspring-test.invalid. --expect accept
+          e2e --host localhost --expect accept --accept leaf   # wrong name, but the user accepted it
+
+      # The fake servers only: HARNESS_SERVERS keeps the session from building Docker images.
+      - name: CalDAV and CardDAV scenarios
+        timeout-minutes: 15
+        env:
+          HARNESS_SERVERS: fake
+          # On Linux `mailsync` is a wrapper script that can't be run through the harness's symlink.
+          MAILSYNC_BIN: /tmp/mailspring/${{ runner.os == 'Linux' && 'mailsync.bin' || 'mailsync' }}
+        run: |
+          python3 -m venv /tmp/harness-venv
+          /tmp/harness-venv/bin/pip install -q -r test/requirements.txt
+          /tmp/harness-venv/bin/python -m pytest test -k dav
+
       - name: Setup AWS CLI
         if: success() && (github.ref == 'refs/heads/master')
-        uses: aws-actions/configure-aws-credentials@v1
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -130,14 +221,14 @@ jobs:
 
       - name: Upload Linux artifact for distribution testing
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: mailsync.tar.gz
           retention-days: 1
 
       - name: Cache build dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /tmp/mailsync-build-deps-v2
           key: ${{ runner.os }}-${{ runner.arch }}-mailsync-deps-${{ hashFiles('**/build.sh') }}
@@ -161,7 +252,7 @@ jobs:
             artifact: mailsync-linux-arm64
     steps:
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.artifact }}
 
@@ -222,7 +313,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: mailsync-linux
 
@@ -300,7 +391,7 @@ jobs:
             arch: arm64
     steps:
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.artifact }}
 
@@ -385,7 +476,7 @@ jobs:
             artifact: mailsync-linux-arm64
     steps:
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.artifact }}
 

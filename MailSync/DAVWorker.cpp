@@ -23,89 +23,17 @@
 #include "Calendar.hpp"
 #include "NetworkRequestUtils.hpp"
 #include "icalendar.h"
+#include "GraphICS.hpp"
 
 #include <string>
 #include <set>
 #include <curl/curl.h>
 
-#ifdef _MSC_VER
-// Windows doesn't have strptime, provide a minimal implementation for HTTP-date parsing
-static char* win32_strptime(const char* s, const char* format, struct tm* tm) {
-    // Only supports the HTTP-date format: "%a, %d %b %Y %H:%M:%S"
-    static const char* months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-    char weekday[4], month[4];
-    int day, year, hour, min, sec;
-
-    if (sscanf_s(s, "%3s, %d %3s %d %d:%d:%d",
-                 weekday, (unsigned)sizeof(weekday),
-                 &day,
-                 month, (unsigned)sizeof(month),
-                 &year, &hour, &min, &sec) != 7) {
-        return nullptr;
-    }
-
-    int mon = -1;
-    for (int i = 0; i < 12; i++) {
-        if (_stricmp(month, months[i]) == 0) {
-            mon = i;
-            break;
-        }
-    }
-    if (mon < 0) return nullptr;
-
-    tm->tm_mday = day;
-    tm->tm_mon = mon;
-    tm->tm_year = year - 1900;
-    tm->tm_hour = hour;
-    tm->tm_min = min;
-    tm->tm_sec = sec;
-
-    // Return pointer past the parsed portion (approximate)
-    return const_cast<char*>(s + strlen(s));
-}
-#define strptime win32_strptime
-#define timegm _mkgmtime
-#endif
 
 struct EventResult {
     std::string icsHref;
     ETAG etag;
 };
-
-// Calendar sync time range configuration
-// Events outside this range are not synced to reduce storage and improve performance
-static const int CALENDAR_SYNC_PAST_MONTHS = 12;
-static const int CALENDAR_SYNC_FUTURE_MONTHS = 18;
-
-struct CalendarSyncRange {
-    time_t start;
-    time_t end;
-    string startStr;  // Formatted for CalDAV time-range filter
-    string endStr;
-};
-
-CalendarSyncRange getCalendarSyncRange() {
-    time_t now = time(nullptr);
-    time_t start = now - (CALENDAR_SYNC_PAST_MONTHS * 30 * 24 * 60 * 60);
-    time_t end = now + (CALENDAR_SYNC_FUTURE_MONTHS * 30 * 24 * 60 * 60);
-    return {
-        start,
-        end,
-        MailUtils::formatDateTimeUTC(start),
-        MailUtils::formatDateTimeUTC(end)
-    };
-}
-
-// RFC 4791 compliant overlap check: event overlaps range if (eventStart < rangeEnd) AND (eventEnd > rangeStart).
-// Used for client-side validation of server results. Some CalDAV servers (notably Bedework
-// and SOGo, per python-caldav project documentation) return events outside the requested
-// time-range, so we validate overlap client-side when processing sync-token responses
-// to avoid accumulating events outside our sync window.
-bool eventOverlapsRange(time_t eventStart, time_t eventEnd, const CalendarSyncRange& range) {
-    // Event overlaps range if it ends after range start AND starts before range end
-    return eventEnd >= range.start && eventStart <= range.end;
-}
 
 // Structs for two-phase transaction pattern: parse data outside the transaction,
 // then perform DB operations inside a short transaction.
@@ -119,12 +47,15 @@ struct ParsedContact {
     bool isGroup;
 };
 
-struct ParsedCalEvent {
+struct ParsedCalResource {
     string etag;
     string href;
     string icsData;
-    ICalendarEvent * icsEvent; // owned by a corresponding ICalendar kept alive in parsedCalendars
+    shared_ptr<ICalendar> cal;
 };
+
+// The rows of each UID in a calendar: icsUID -> RECURRENCE-ID -> etag.
+typedef map<string, map<string, string>> CalendarRowEtags;
 
 static string firstPropVal(json attrs, string key, string fallback = "") {
     if (!attrs.count(key)) return fallback;
@@ -245,16 +176,207 @@ static string normalizeHref(const string & href) {
     return result;
 }
 
+static string lowercased(string value) {
+    transform(value.begin(), value.end(), value.begin(),
+              [](unsigned char c) { return (char)tolower(c); });
+    return value;
+}
+
+static CalendarRowEtags etagsByUID(const vector<shared_ptr<Event>> & rows) {
+    CalendarRowEtags etags {};
+    for (auto & row : rows) {
+        etags[row->icsUID()][row->recurrenceId()] = row->etag();
+    }
+    return etags;
+}
+
+// The calendar resources in a calendar-multiget response. Responses without a body are skipped.
+static vector<ParsedCalResource> resourcesIn(shared_ptr<DavXML> doc, shared_ptr<spdlog::logger> logger) {
+    vector<ParsedCalResource> resources {};
+    doc->evaluateXPath("//D:response", ([&](xmlNodePtr node) {
+        auto etag = doc->nodeContentAtXPath(".//D:getetag/text()", node);
+        auto icsData = doc->nodeContentAtXPath(".//caldav:calendar-data/text()", node);
+
+        // Skip empty responses (Google sometimes returns empty data)
+        if (etag == "" || icsData == "") {
+            if (etag != "") {
+                logger->info("Received calendar event {} with an empty body", etag);
+            }
+            return;
+        }
+
+        auto cal = make_shared<ICalendar>(icsData);
+        if (cal->Events.empty()) return;
+
+        auto href = doc->nodeContentAtXPath(".//D:href/text()", node);
+        for (auto icsEvent : cal->Events) {
+            if (icsEvent->DtStart.IsEmpty()) {
+                logger->info("Received calendar event with no start time: {} ({} bytes)", href, icsData.size());
+            }
+        }
+        resources.push_back({etag, href, icsData, cal});
+    }));
+    return resources;
+}
+
+/*
+ Stores a served copy of a calendar resource in the rows of its UID: a row per VEVENT, keyed by
+ RECURRENCE-ID, and the rows of occurrences the copy no longer holds removed, such as an exception
+ the organizer dropped so its occurrence rejoined the series. A UID names one resource in a calendar
+ (RFC 4791 section 4.1), so every row of the UID belongs to that copy. A VEVENT without a row gets
+ one only if it overlaps `newRowsWithin`, when given. Runs inside the caller's transaction.
+
+ `listed` holds the rows as they stood before the server listed its changes. A UID whose rows differ
+ from those is left alone: a task stored them since, from its own write, and the listing's copy can
+ predate that write (a multiget of a few events on iCloud can take 30 seconds).
+
+ Returns false when it left a UID alone.
+*/
+static bool storeResource(MailStore * store, shared_ptr<spdlog::logger> logger, const string & accountId,
+                          const string & calendarId, const ParsedCalResource & resource,
+                          const CalendarSyncRange * newRowsWithin, const CalendarRowEtags * listed) {
+    map<string, vector<ICalendarEvent *>> veventsByUID {};
+    for (auto vevent : resource.cal->Events) {
+        if (!vevent->DtStart.IsEmpty()) {
+            veventsByUID[vevent->UID].push_back(vevent);
+        }
+    }
+    bool storedAll = true;
+    for (auto & [uid, vevents] : veventsByUID) {
+        auto rows = store->findAll<Event>(Query().equal("calendarId", calendarId).equal("icsuid", uid));
+        if (listed) {
+            auto before = listed->count(uid) ? listed->at(uid) : map<string, string>{};
+            if (etagsByUID(rows)[uid] != before) {
+                logger->info("- Kept {}: written since the server listed its changes", uid);
+                storedAll = false;
+                continue;
+            }
+        }
+        map<string, shared_ptr<Event>> rowsByRecurrenceId {};
+        for (auto & row : rows) {
+            rowsByRecurrenceId[row->recurrenceId()] = row;
+        }
+        set<string> served {};
+        for (auto vevent : vevents) {
+            served.insert(vevent->RecurrenceId);
+            auto existing = rowsByRecurrenceId.find(vevent->RecurrenceId);
+            if (existing != rowsByRecurrenceId.end()) {
+                existing->second->applyICSEventData(resource.etag, resource.href, resource.icsData, vevent);
+                store->save(existing->second.get());
+            } else if (!newRowsWithin || eventOverlapsRange(vevent->DtStart.toUnix(), endOf(vevent), *newRowsWithin)) {
+                auto event = make_shared<Event>(resource.etag, accountId, calendarId, resource.icsData, vevent);
+                event->setHref(resource.href);
+                store->save(event.get());
+                // A resource can repeat a RECURRENCE-ID (two masters, two overrides of one occurrence);
+                // the repeat updates this row rather than inserting its id again.
+                rowsByRecurrenceId[vevent->RecurrenceId] = event;
+            }
+        }
+        for (auto & row : rows) {
+            if (!served.count(row->recurrenceId())) {
+                logger->info("Removed occurrence {} of {}: no longer in its resource", row->recurrenceId(), uid);
+                store->remove(row.get());
+            }
+        }
+    }
+    return storedAll;
+}
+
 // Generate the CalDAV resource href for a new event that has no stored href yet.
 //
-// Returns the CalDAV resource href for an event. Exceptions are embedded inline in
-// the master's VCALENDAR (RFC 4791 §4.1), so all events use "{uid}.ics".
+// Exceptions are embedded inline in the master's VCALENDAR (RFC 4791 section 4.1), so all
+// events use "{uid}.ics".
+//
+// The UID reaches us from an ICS the user did not write - an invitation attached to any
+// message can be stored on a calendar - and it lands in a request path and in the body of a
+// calendar-multiget. A UID carrying dot segments or a slash would address a different
+// resource once libcurl normalises the path, so anything outside the unreserved set earns a
+// generated name instead. The UID inside the ICS is untouched; only the resource name here
+// is constrained, which RFC 4791 section 5.3.2 leaves to the client.
 static string hrefForNewEvent(const string & calendarPath, shared_ptr<Event> event) {
     string uid = event->icsUID();
-    if (uid.empty()) {
-        uid = MailUtils::idRandomlyGenerated();
+    bool safe = !uid.empty() && uid.size() <= 200;
+    for (char c : uid) {
+        // Spelled out rather than isalnum(), whose answer depends on the C locale.
+        bool unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '@';
+        if (!unreserved) {
+            safe = false;
+            break;
+        }
     }
-    return calendarPath + uid + ".ics";
+    // The character check still admits "..", a traversal segment.
+    if (safe && uid.find("..") != string::npos) {
+        safe = false;
+    }
+    // Stable per event: writeAndResyncEvent and deleteEvent both rebuild an unstored href here, and
+    // two names for one UID are a no-uid-conflict (RFC 4791 section 5.3.2). The row id is base58.
+    return calendarPath + (safe ? uid : event->id()) + ".ics";
+}
+
+// Escape text destined for an XML text node, so an href taken from a server response cannot
+// close its element and introduce siblings. Hrefs are echoed straight back into the body of a
+// multiget, and they arrive from the server rather than from us.
+static string xmlEscape(const string & text) {
+    string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+static bool answeredWithRedirect(const SyncException & e) {
+    return e.key.rfind("Invalid Response Code: 3", 0) == 0;
+}
+
+// Whether the server answered the https .well-known probe in a way a retry would repeat: any
+// status but 408, 429 and 5xx. PerformExpectedRedirect reports a timeout or a refused connection
+// as "", the same as a 404, so after one of those the guessed root says nothing about the host:
+// a Nextcloud or SOGo host redirects its root to the web UI, and skipping for the session would
+// stop its contacts and calendars until mailsync restarts.
+static bool wellKnownAnswered(long httpStatus) {
+    return httpStatus >= 200 && httpStatus < 500 && httpStatus != 408 && httpStatus != 429;
+}
+
+// Where https://host/.well-known/<service> redirects, or "". Never over cleartext (RFC 6764 section 6:
+// "clients MUST first attempt an HTTP connection with TLS"): the next request carries the account's
+// password, and a cleartext answer, or an http:// target, would let anyone on the path choose where.
+static string wellKnownContextURL(shared_ptr<spdlog::logger> logger, const string & host, const string & service, long * httpStatus) {
+    string target = PerformExpectedRedirect("https://" + host + "/.well-known/" + service, httpStatus);
+    if (target != "" && target.rfind("https://", 0) != 0) {
+        logger->info("Ignoring the .well-known/{} redirect to {}, which is not https", service, target);
+        return "";
+    }
+    return target;
+}
+
+// The current-user-principal PROPFIND that starts discovery at `root` (RFC 6764 section 6).
+// nullptr when `root` is the "/" that section offers as a guess, after .well-known answered, and it
+// answers with a redirect: nothing named a DAV service there, and a website redirects its root. A
+// redirect from a root that .well-known did name, or one reached because the .well-known probe
+// failed, is thrown like any other failure, because mailsync does not follow it.
+static shared_ptr<DavXML> principalAtDiscoveryRoot(DAVWorker * worker, const string & root, bool rootIsGuess) {
+    try {
+        return worker->performXMLRequest(root, "PROPFIND",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<A:propfind xmlns:A=\"DAV:\"><A:prop>"
+            "<A:current-user-principal/><A:principal-URL/><A:resourcetype/>"
+            "</A:prop></A:propfind>",
+            "0");
+    } catch (SyncException & e) {
+        if (rootIsGuess && answeredWithRedirect(e)) {
+            return nullptr;
+        }
+        throw;
+    }
 }
 
 // Rate limiting constants (RFC 6585/7231 compliance)
@@ -269,75 +391,6 @@ size_t headerCallback(char* buffer, size_t size, size_t nitems, void* userdata) 
     size_t totalSize = size * nitems;
     capturedHeaders.append(buffer, totalSize);
     return totalSize;
-}
-
-// HTTP Protocol Quirk: Header Case Sensitivity
-// While HTTP specifications (RFC 7230) require case-insensitive header handling, some
-// server implementations or proxies treat headers as case-sensitive. The Python caldav
-// library uses CaseInsensitiveDict for all header operations. We achieve the same effect
-// by normalizing both the headers and search term to lowercase before matching.
-static string extractHeader(const string& headers, const string& headerName) {
-    string searchFor = headerName + ":";
-    size_t pos = 0;
-
-    // Case-insensitive search (handles server inconsistencies)
-    string headersLower = headers;
-    string searchLower = searchFor;
-    transform(headersLower.begin(), headersLower.end(), headersLower.begin(), ::tolower);
-    transform(searchLower.begin(), searchLower.end(), searchLower.begin(), ::tolower);
-
-    pos = headersLower.find(searchLower);
-    if (pos == string::npos) {
-        return "";
-    }
-
-    // Find the value after the colon
-    size_t valueStart = pos + searchFor.length();
-    size_t valueEnd = headers.find("\r\n", valueStart);
-    if (valueEnd == string::npos) {
-        valueEnd = headers.find("\n", valueStart);
-    }
-    if (valueEnd == string::npos) {
-        valueEnd = headers.length();
-    }
-
-    string value = headers.substr(valueStart, valueEnd - valueStart);
-
-    // Trim whitespace
-    size_t start = value.find_first_not_of(" \t");
-    size_t end = value.find_last_not_of(" \t\r\n");
-    if (start == string::npos) return "";
-    return value.substr(start, end - start + 1);
-}
-
-// Parse Retry-After header value (RFC 7231)
-// Supports both delay-seconds (integer) and HTTP-date formats
-int DAVWorker::parseRetryAfter(const string& retryAfter) {
-    if (retryAfter.empty()) {
-        return 0;
-    }
-
-    // Try parsing as integer (delay-seconds format)
-    try {
-        int seconds = stoi(retryAfter);
-        if (seconds > 0) {
-            return seconds;
-        }
-    } catch (...) {
-        // Not an integer, try parsing as HTTP-date
-    }
-
-    // Try parsing as HTTP-date (e.g., "Fri, 31 Dec 2024 23:59:59 GMT")
-    struct tm tm = {};
-    if (strptime(retryAfter.c_str(), "%a, %d %b %Y %H:%M:%S", &tm) != nullptr) {
-        time_t targetTime = timegm(&tm);
-        time_t now = time(nullptr);
-        if (targetTime > now) {
-            return static_cast<int>(targetTime - now);
-        }
-    }
-
-    return 0;
 }
 
 void DAVWorker::applyRateLimitDelay() {
@@ -376,7 +429,7 @@ void DAVWorker::recordRateLimitResponse(int httpCode, const string& retryAfter) 
     consecutiveSuccesses = 0;
 
     // Parse Retry-After header if present
-    int retrySeconds = parseRetryAfter(retryAfter);
+    int retrySeconds = ParseRetryAfter(retryAfter);
 
     if (retrySeconds > 0) {
         // Server specified a wait time
@@ -412,14 +465,14 @@ DAVWorker::DAVWorker(shared_ptr<Account> account) :
     xmlInitParser();
 }
 
-void DAVWorker::run() {
-    runContacts();
-    runCalendars();
-}
-
 void DAVWorker::runContacts() {
     if (account->provider() == "gmail") {
         // Gmail sync uses a separate GoogleContactsWorker
+        return;
+    }
+    if (account->isMicrosoft()) {
+        // Microsoft serves no CardDAV. Discovery ends at Outlook on the web, whose 401 would read
+        // as a failed sign-in and stop calendar sync along with it.
         return;
     }
 
@@ -444,11 +497,10 @@ void DAVWorker::runContacts() {
                 cachedAddressBook = nullptr;
                 return;
             }
-            // Handle network errors during discovery (DNS resolution failure, connection refused, etc.)
-            // These indicate the CardDAV server is unreachable - skip contact sync rather than crashing.
+            // DNS failure, connection refused, etc. Discovery stays incomplete so it runs again
+            // next cycle; a transient outage must not suppress CardDAV for the whole session.
             if (e.isOffline()) {
-                logger->info("CardDAV server unreachable during discovery ({}), skipping contact sync", e.key);
-                contactsDiscoveryComplete = true;
+                logger->info("CardDAV server unreachable during discovery ({}), will retry next cycle", e.key);
                 cachedAddressBook = nullptr;
                 return;
             }
@@ -565,6 +617,69 @@ bool DAVWorker::validateCachedAddressBook() {
     }
 }
 
+// An address book in the addressbook home's listing, with what preferredAddressBook reads.
+struct AddressBookListing {
+    string url;
+    string displayName;
+    string ctag;
+    string skipReason; // why this is not the user's own writable book, or ""
+    bool markedDefault = false;
+};
+
+/*
+ Whether contacts created in Mailspring could be stored in this address book. Mirrors
+ calendarIsWritable: an absent DAV:current-user-privilege-set (optional, RFC 3744 section 5.4)
+ counts as writable, and the lookup is scoped to the propstat carrying a 200 status. Creating a
+ card needs DAV:bind on the collection, which DAV:write and DAV:all contain; DAV:write-content
+ alone only allows editing existing cards.
+*/
+static bool addressBookAcceptsNewCards(shared_ptr<DavXML> doc, xmlNodePtr responseNode) {
+    const string found =
+        "./D:propstat[contains(./D:status, '200')]/D:prop/D:current-user-privilege-set";
+
+    bool advertised = false;
+    doc->evaluateXPath(found, ([&](xmlNodePtr) { advertised = true; }), responseNode);
+    if (!advertised) {
+        return true;
+    }
+    bool writable = false;
+    doc->evaluateXPath(found + "//D:write|" + found + "//D:bind|" + found + "//D:all",
+                       ([&](xmlNodePtr) { writable = true; }), responseNode);
+    return writable;
+}
+
+/*
+ Picks the one address book contacts sync with. CardDAV defines no primary book (an address
+ book home may hold any number, RFC 6352 section 6), and servers list several:
+
+ - A book with a skipReason is passed over: Nextcloud's generated books
+   (`z-app-generated--contactsinteraction--recent`, "Recently contacted", and the
+   `z-server-generated--system` directory of every user, both listed after the user's own), a
+   directory gateway / GAL (draft-daboo-carddav-directory-gateway: the CARDDAV:directory resource
+   type, as on SOGo's LDAP sources, or named by the principal's CARDDAV:directory-gateway), and a
+   book the user cannot add cards to (another user's read-only share).
+ - Of the rest, the first the server marks as default wins: the home's
+   CARDDAV:default-addressbook-URL (Apple Calendar Server), or a final path segment "default"
+   (Google `lists/default`, Fastmail `Default`).
+ - Otherwise the first listed, which is the user's own book on Nextcloud, SOGo and iCloud.
+
+ Display names are never compared: users and servers name and localise books freely. When every
+ book is passed over, the same preference runs over all of them, so a server whose only book
+ looks read-only still has its contacts synced.
+*/
+static size_t preferredAddressBook(const vector<AddressBookListing> & books) {
+    for (bool requireEligible : {true, false}) {
+        for (bool requireDefault : {true, false}) {
+            for (size_t i = 0; i < books.size(); i++) {
+                if (requireEligible && books[i].skipReason != "") continue;
+                if (requireDefault && !books[i].markedDefault) continue;
+                return i;
+            }
+        }
+    }
+    return 0;
+}
+
 /*
  Performs full address book discovery via DNS SRV + .well-known + PROPFIND chain.
  Currently we load whatever contact book we have saved locally, but still re-run the DNS + well-known
@@ -598,57 +713,132 @@ shared_ptr<ContactBook> DAVWorker::resolveAddressBook() {
 
     // Use the .well-known convention to try to look up the root path of the carddav service at the host. If this doesn't
     // work, that's fine with us, we just try the root.
-    string cardRoot = PerformExpectedRedirect("https://" + cardHost + "/.well-known/carddav");
+    long wellKnownStatus = 0;
+    string cardRoot = wellKnownContextURL(logger, cardHost, "carddav", &wellKnownStatus);
+    bool rootIsGuess = false;
     if (cardRoot == "") {
-        cardRoot = PerformExpectedRedirect("http://" + cardHost + "/.well-known/carddav");
-        if (cardRoot == "" || cardRoot.find("/.well-known") != string::npos) {
-            // if we couldn't find the root or the redirect looks like it was sending us in a circle,
-            // (or redirecting us to https://) fall back to the root.
-            cardRoot = cardHost + "/";
-        }
-    }
-    
-    if (cardRoot == "https://mail.yahoo.com/") {
-        // workaound yahoo second redirect above sending us to mail.yahoo.com...
-        return existing;
+        cardRoot = cardHost + "/";
+        rootIsGuess = true;
     }
     
     // Fetch the current user principal URL from the CardDav root
-    auto principalDoc = performXMLRequest(cardRoot, "PROPFIND", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><A:propfind xmlns:A=\"DAV:\"><A:prop><A:current-user-principal/><A:principal-URL/><A:resourcetype/></A:prop></A:propfind>");
+    auto principalDoc = principalAtDiscoveryRoot(this, cardRoot, rootIsGuess && wellKnownAnswered(wellKnownStatus));
+    if (principalDoc == nullptr) {
+        logger->info("CardDAV: {} redirects and nothing names a service there, skipping contact sync", cardRoot);
+        return nullptr;
+    }
     string cardPrincipal = principalDoc->nodeContentAtXPath("//D:current-user-principal/D:href/text()");
     if (cardPrincipal.find("://") == string::npos) {
         cardPrincipal = replacePath(cardRoot, cardPrincipal);
     }
     
-    // Fetch the address book home set URL from the user principal URL
-    auto abSetDoc = performXMLRequest(cardPrincipal, "PROPFIND", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><A:propfind xmlns:A=\"DAV:\"><A:prop><A:displayname/><A:resourcetype/><B:addressbook-home-set xmlns:B=\"urn:ietf:params:xml:ns:carddav\"/></A:prop></A:propfind>");
+    // Fetch the address book home set URL from the user principal URL. Depth 0, as for calendars.
+    auto abSetDoc = performXMLRequest(cardPrincipal, "PROPFIND", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><A:propfind xmlns:A=\"DAV:\"><A:prop><A:displayname/><A:resourcetype/><B:addressbook-home-set xmlns:B=\"urn:ietf:params:xml:ns:carddav\"/><B:directory-gateway xmlns:B=\"urn:ietf:params:xml:ns:carddav\"/></A:prop></A:propfind>", "0");
     auto abSetURL = abSetDoc->nodeContentAtXPath("//carddav:addressbook-home-set/D:href/text()");
     if (abSetURL.find("://") == string::npos) {
         abSetURL = replacePath(cardRoot, abSetURL);
     }
-    
-    // Hit the home address book set to retrieve the individual address books (including ctag)
-    auto abSetContentsDoc = performXMLRequest(abSetURL, "PROPFIND", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><d:propfind xmlns:d=\"DAV:\" xmlns:cs=\"http://calendarserver.org/ns/\"><d:prop><d:resourcetype /><d:displayname /><cs:getctag /></d:prop></d:propfind>");
-
-    // Iterate over the address books and run a sync on each one
-    // TODO: Pick the primary one somehow!
-
-    abSetContentsDoc->evaluateXPath("//D:response[.//carddav:addressbook]", ([&](xmlNodePtr node) {
-        string abHREF = abSetContentsDoc->nodeContentAtXPath(".//D:href/text()", node);
-        string abURL = (abHREF.find("://") == string::npos) ? replacePath(abSetURL, abHREF) : abHREF;
-        string ctag = abSetContentsDoc->nodeContentAtXPath(".//cs:getctag/text()", node);
-        if (!existing) {
-            existing = make_shared<ContactBook>(account->id() + "-default", account->id());
-        }
-        existing->setSource("carddav");
-        existing->setURL(abURL);
-        // Save without ctag - ctag is only persisted after a successful sync.
-        // (Setting it here would cause the first sync to see oldCtag == newCtag and skip.)
-        store->save(existing.get());
-        existing->setCtag(ctag); // set in-memory for comparison, not yet in DB
+    set<string> directoryPaths {};
+    abSetDoc->evaluateXPath("//carddav:directory-gateway/D:href", ([&](xmlNodePtr node) {
+        directoryPaths.insert(normalizeHref(abSetDoc->nodeContentAtXPath("./text()", node)));
     }));
 
+    // Hit the home address book set to retrieve the individual address books (including ctag)
+    auto abSetContentsDoc = performXMLRequest(abSetURL, "PROPFIND",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<d:propfind xmlns:d=\"DAV:\" xmlns:cs=\"http://calendarserver.org/ns/\" xmlns:card=\"urn:ietf:params:xml:ns:carddav\">"
+        "<d:prop><d:resourcetype /><d:displayname /><cs:getctag /><d:current-user-privilege-set />"
+        "<card:default-addressbook-URL /></d:prop></d:propfind>");
+    string defaultPath = abSetContentsDoc->nodeContentAtXPath("//carddav:default-addressbook-URL/D:href/text()");
+    if (defaultPath != "") {
+        defaultPath = normalizeHref(defaultPath);
+    }
+
+    vector<AddressBookListing> books {};
+    abSetContentsDoc->evaluateXPath("//D:response[.//carddav:addressbook]", ([&](xmlNodePtr node) {
+        string abHREF = abSetContentsDoc->nodeContentAtXPath(".//D:href/text()", node);
+        string path = normalizeHref(abHREF);
+        string lastSegment = path.substr(path.find_last_of('/') + 1);
+        bool hasDirectoryType = false;
+        abSetContentsDoc->evaluateXPath(".//D:resourcetype/carddav:directory", ([&](xmlNodePtr) { hasDirectoryType = true; }), node);
+
+        AddressBookListing book;
+        book.url = (abHREF.find("://") == string::npos) ? replacePath(abSetURL, abHREF) : abHREF;
+        book.displayName = abSetContentsDoc->nodeContentAtXPath(".//D:displayname/text()", node);
+        book.ctag = abSetContentsDoc->nodeContentAtXPath(".//cs:getctag/text()", node);
+        book.markedDefault = (path == defaultPath) || (lowercased(lastSegment) == "default");
+        if (lastSegment.find("z-app-generated--") == 0 || lastSegment.find("z-server-generated--") == 0) {
+            book.skipReason = "generated by Nextcloud";
+        } else if (hasDirectoryType || directoryPaths.count(path)) {
+            book.skipReason = "directory";
+        } else if (!addressBookAcceptsNewCards(abSetContentsDoc, node)) {
+            book.skipReason = "read-only";
+        }
+        books.push_back(book);
+    }));
+
+    if (books.empty()) {
+        return existing;
+    }
+
+    // The book already synced is kept while it is still listed and not passed over, so an account
+    // whose server lists several books doesn't switch (and refetch every card) when the listing
+    // order or the preference changes. One passed over, like Nextcloud's "Recently contacted"
+    // synced before the preference existed, is replaced.
+    size_t chosenIndex = preferredAddressBook(books);
+    if (existing && existing->url() != "") {
+        for (size_t i = 0; i < books.size(); i++) {
+            if (books[i].skipReason == "" && normalizeHref(books[i].url) == normalizeHref(existing->url())) {
+                chosenIndex = i;
+                break;
+            }
+        }
+    }
+    const AddressBookListing & chosen = books[chosenIndex];
+    for (auto & book : books) {
+        string role = &book == &chosen ? "selected" : book.skipReason != "" ? "skipped, " + book.skipReason : "not selected";
+        logger->info("- Address book '{}' {}{}: {}", book.displayName, book.url, book.markedDefault ? " (default)" : "", role);
+    }
+
+    if (!existing) {
+        existing = make_shared<ContactBook>(account->id() + "-default", account->id());
+    } else if (existing->url() != "" && existing->url() != chosen.url) {
+        logger->info("- Selected address book changed from {}, syncing it in full", existing->url());
+        removeContactsInBook(existing);
+        existing->setCtag("");
+        existing->setSyncToken("");
+    }
+    existing->setSource(CARDDAV_SYNC_SOURCE);
+    existing->setURL(chosen.url);
+    // Saved without the listed ctag, which is persisted only after a successful sync: the first
+    // sync of this URL would otherwise see oldCtag == newCtag and skip.
+    store->save(existing.get());
+    existing->setCtag(chosen.ctag);
     return existing;
+}
+
+/*
+ Removes every contact and group synced from this book. Called when a different address book is
+ selected: an initial sync-collection only reports the members of the new book (RFC 6578
+ section 3.4), so the previous book's cards would otherwise stay in the contact list.
+*/
+void DAVWorker::removeContactsInBook(shared_ptr<ContactBook> ab) {
+    auto contacts = store->findAll<Contact>(Query().equal("bookId", ab->id()));
+    size_t contactCount = contacts.size(); // chunksOfVector empties it
+    for (auto & chunk : MailUtils::chunksOfVector(contacts, 100)) {
+        MailStoreTransaction transaction{store, "removeContactsInBook"};
+        for (auto & contact : chunk) {
+            store->remove(contact.get());
+        }
+        transaction.commit();
+    }
+    auto groups = store->findAll<ContactGroup>(Query().equal("bookId", ab->id()));
+    MailStoreTransaction transaction{store, "removeContactsInBook:groups"};
+    for (auto & group : groups) {
+        store->remove(group.get());
+    }
+    transaction.commit();
+    logger->info("- Removed {} contacts and {} groups of the previous address book", contactCount, groups.size());
 }
 
 /*
@@ -675,22 +865,21 @@ string DAVWorker::resolveCalendarHomeURL() {
     }
 
     // .well-known/caldav redirect to find service root
-    string calRoot = PerformExpectedRedirect("https://" + caldavHost + "/.well-known/caldav");
-    if (calRoot == "") {
-        calRoot = PerformExpectedRedirect("http://" + caldavHost + "/.well-known/caldav");
-    }
+    long wellKnownStatus = 0;
+    string calRoot = wellKnownContextURL(logger, caldavHost, "caldav", &wellKnownStatus);
+    bool rootIsGuess = false;
     if (calRoot == "" || calRoot.find("/.well-known") != string::npos) {
-        // Include scheme so that replacePath() and performXMLRequest() receive a
-        // consistent full URL regardless of which branch was taken above.
+        // With the scheme, so replacePath() resolves the principal's href against a full URL.
         calRoot = "https://" + caldavHost + "/";
+        rootIsGuess = true;
     }
 
     // PROPFIND root → current-user-principal (RFC 5397)
-    auto principalDoc = performXMLRequest(calRoot, "PROPFIND",
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-        "<A:propfind xmlns:A=\"DAV:\"><A:prop>"
-        "<A:current-user-principal/><A:principal-URL/><A:resourcetype/>"
-        "</A:prop></A:propfind>");
+    auto principalDoc = principalAtDiscoveryRoot(this, calRoot, rootIsGuess && wellKnownAnswered(wellKnownStatus));
+    if (principalDoc == nullptr) {
+        logger->info("CalDAV: {} redirects and nothing names a service there, skipping calendar discovery", calRoot);
+        return "";
+    }
     string calPrincipalURL = principalDoc->nodeContentAtXPath("//D:current-user-principal/D:href/text()");
     if (calPrincipalURL.empty()) {
         logger->info("CalDAV: server returned no current-user-principal, skipping calendar discovery");
@@ -700,11 +889,15 @@ string DAVWorker::resolveCalendarHomeURL() {
         calPrincipalURL = replacePath(calRoot, calPrincipalURL);
     }
 
-    // PROPFIND principal → calendar-home-set (RFC 4791 §6.2.1)
+    cachedCalPrincipalPath = normalizeHref(calPrincipalURL);
+
+    // PROPFIND principal → calendar-home-set (RFC 4791 §6.2.1). Depth 0: at Depth 1 Nextcloud also
+    // answers for the principal's calendar-proxy-read/-write children, and the last home set wins.
     auto homeSetDoc = performXMLRequest(calPrincipalURL, "PROPFIND",
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
-        "<d:prop><c:calendar-home-set/></d:prop></d:propfind>");
+        "<d:prop><c:calendar-home-set/></d:prop></d:propfind>",
+        "0");
     string homeSetURL = homeSetDoc->nodeContentAtXPath("//caldav:calendar-home-set/D:href/text()");
     if (homeSetURL.empty()) {
         logger->info("CalDAV: server returned no calendar-home-set, skipping calendar discovery");
@@ -773,7 +966,7 @@ void DAVWorker::writeAndResyncContact(shared_ptr<Contact> contact) {
         // read the card back to ingest server-side changes and the new etag
         // IMPORTANT: We receive a new copy of this contact with possibly new data.
         // DO NOT SAVE the one in the outer scope!
-        auto abDoc = performXMLRequest(ab->url(), "REPORT", "<c:addressbook-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><d:getetag /><c:address-data /></d:prop><d:href>"+href+"</d:href></c:addressbook-multiget>");
+        auto abDoc = performXMLRequest(ab->url(), "REPORT", "<c:addressbook-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><d:getetag /><c:address-data /></d:prop><d:href>" + xmlEscape(href) + "</d:href></c:addressbook-multiget>");
         abDoc->evaluateXPath("//D:response", ([&](xmlNodePtr node) {
             bool isGroup = false;
             auto serverside = ingestAddressDataNode(abDoc, node, isGroup);
@@ -883,7 +1076,7 @@ void DAVWorker::runForAddressBook(shared_ptr<ContactBook> ab) {
     for (auto chunk : MailUtils::chunksOfVector(needed, 90)) {
         string payload = "";
         for (auto & href : chunk) {
-            payload += "<d:href>" + href + "</d:href>";
+            payload += "<d:href>" + xmlEscape(href) + "</d:href>";
         }
 
         // Fetch the data
@@ -904,14 +1097,13 @@ void DAVWorker::runForAddressBook(shared_ptr<ContactBook> ab) {
             }
             auto vcard = make_shared<VCard>(vcardString);
             if (vcard->incomplete()) {
-                logger->info("Unable to decode vcard: {}", vcardString);
+                logger->info("Unable to decode vcard ({} bytes)", vcardString.size());
                 return;
             }
             string id = vcard->getUniqueId()->getValue();
             if (id == "") id = MailUtils::idForCalendar(account->id(), href);
             string email = vcard->getEmails().front()->getValue();
-            string name = vcard->getFormattedName()->getValue();
-            if (name == "") name = vcard->getName()->getValue();
+            string name = vcard->displayName();
             bool isGroup = DAVUtils::isGroupCard(vcard);
             parsed.push_back({id, etag, href, vcardString, email, name, isGroup});
         }));
@@ -1136,7 +1328,7 @@ bool DAVWorker::runForAddressBookWithSyncToken(shared_ptr<ContactBook> ab, int r
         for (auto chunk : MailUtils::chunksOfVector(neededHrefs, 90)) {
             string payload = "";
             for (auto & href : chunk) {
-                payload += "<d:href>" + href + "</d:href>";
+                payload += "<d:href>" + xmlEscape(href) + "</d:href>";
             }
 
             auto abDoc = performXMLRequest(ab->url(), "REPORT",
@@ -1158,14 +1350,13 @@ bool DAVWorker::runForAddressBookWithSyncToken(shared_ptr<ContactBook> ab, int r
                 }
                 auto vcard = make_shared<VCard>(vcardString);
                 if (vcard->incomplete()) {
-                    logger->info("Unable to decode vcard: {}", vcardString);
+                    logger->info("Unable to decode vcard ({} bytes)", vcardString.size());
                     return;
                 }
                 string id = vcard->getUniqueId()->getValue();
                 if (id == "") id = MailUtils::idForCalendar(account->id(), href);
                 string email = vcard->getEmails().front()->getValue();
-                string name = vcard->getFormattedName()->getValue();
-                if (name == "") name = vcard->getName()->getValue();
+                string name = vcard->displayName();
                 bool isGroup = DAVUtils::isGroupCard(vcard);
                 parsed.push_back({id, etag, href, vcardString, email, name, isGroup});
             }));
@@ -1287,14 +1478,13 @@ shared_ptr<Contact> DAVWorker::ingestAddressDataNode(shared_ptr<DavXML> doc, xml
     
     auto vcard = make_shared<VCard>(vcardString);
     if (vcard->incomplete()) {
-        logger->info("Unable to decode vcard: {}", vcardString);
+        logger->info("Unable to decode vcard ({} bytes)", vcardString.size());
         return nullptr;
     }
     string id = vcard->getUniqueId()->getValue();
     if (id == "") id = MailUtils::idForCalendar(account->id(), href);
     string email = vcard->getEmails().front()->getValue();
-    string name = vcard->getFormattedName()->getValue();
-    if (name == "") name = vcard->getName()->getValue();
+    string name = vcard->displayName();
     
     auto contact = store->find<Contact>(Query().equal("id", id));
     if (!contact) {
@@ -1341,7 +1531,7 @@ void DAVWorker::rebuildContactGroup(shared_ptr<Contact> contact) {
     }
     // vcard3 members / icloud
     for (const auto & prop : vcard->getExtendedProperties()) {
-        if (prop->getName()!= X_VCARD3_MEMBER) continue;
+        if (prop->baseName() != X_VCARD3_MEMBER) continue;
         string mid = prop->getValue();
         if (mid.find("urn:uuid:") == 0) {
             mid = mid.substr(9);
@@ -1350,6 +1540,75 @@ void DAVWorker::rebuildContactGroup(shared_ptr<Contact> contact) {
     }
     
     group->syncMembers(store, members);
+}
+
+/*
+ Whether the server says this calendar's events may be changed.
+
+ DAV:current-user-privilege-set is optional (RFC 3744 section 5.4). A server that omits it is
+ not declaring the calendar read-only, so an absent set counts as writable and the server is
+ left to reject the write if it disagrees; refusing locally would make every calendar on such
+ a server permanently uneditable. DAV:write is an aggregate, and servers may advertise the
+ privileges it contains rather than DAV:write itself, so DAV:write-content, DAV:bind and
+ DAV:all each independently mean writable. The client holds one boolean per calendar, so a
+ calendar granting write-content without bind (RFC 3744 sections 3.9 and 3.10: existing
+ events editable, new ones not) is reported writable and the server refuses the create.
+
+ The lookup is scoped to the propstat carrying a 200 status. A multistatus also carries a
+ propstat for the properties the server does not have, with those elements present but empty
+ (RFC 4918 section 9.1), and an unscoped match finds that one - reporting every calendar
+ read-only on exactly the servers that omit the property.
+
+ @param advertised Set to whether the server supplied the property at all.
+*/
+static bool calendarIsWritable(shared_ptr<DavXML> doc, xmlNodePtr responseNode, bool & advertised) {
+    const string found =
+        "./D:propstat[contains(./D:status, '200')]/D:prop/D:current-user-privilege-set";
+
+    advertised = false;
+    doc->evaluateXPath(found, ([&](xmlNodePtr) { advertised = true; }), responseNode);
+    if (!advertised) {
+        return true;
+    }
+
+    bool writable = false;
+    doc->evaluateXPath(found + "//D:write|" + found + "//D:write-content|" + found +
+                           "//D:bind|" + found + "//D:all",
+                       ([&](xmlNodePtr) { writable = true; }), responseNode);
+    return writable;
+}
+
+/*
+ Whether this calendar belongs to the account we are syncing, rather than being one somebody
+ else has shared with it.
+
+ DAV:owner (RFC 3744 section 5.1) names the principal that owns the collection, which is the
+ server's own answer to the question. It matters because the client uses "is this calendar
+ mine" to pick which copy of an invitation to write an RSVP onto, and the alternative signal
+ - the calendar's display name - is text any sharer chooses. Someone who shares a writable
+ calendar named after the recipient's own address would otherwise capture their replies.
+
+ Returns "mine", "other", or "" when the server declines to say. runCalendars() only trusts
+ "other" when some calendar on the account came back "mine"; see there.
+ */
+static string calendarOwnership(shared_ptr<DavXML> doc, xmlNodePtr responseNode,
+                                const string & principalPath) {
+    if (principalPath.empty()) {
+        return "";
+    }
+    const string ownerPath =
+        "./D:propstat[contains(./D:status, '200')]/D:prop/D:owner/D:href/text()";
+    string owner = doc->nodeContentAtXPath(ownerPath, responseNode);
+    if (owner.empty()) {
+        return "";
+    }
+
+    // Google names the principal "<calendar-home>/user", one segment below the calPrincipal the
+    // Gmail branch builds. Case-folded: principalPath keeps the case the user typed.
+    const string normalized = lowercased(normalizeHref(owner));
+    const string principal = lowercased(principalPath);
+    const bool mine = normalized == principal || normalized == principal + "/user";
+    return mine ? "mine" : "other";
 }
 
 void DAVWorker::runCalendars() {
@@ -1401,6 +1660,7 @@ void DAVWorker::runCalendars() {
         "<ical:calendar-color />"
         "<c:calendar-description />"
         "<d:current-user-privilege-set />"
+        "<d:owner />"
         "<ical:calendar-order />"
         "</d:prop>"
         "</d:propfind>";
@@ -1425,6 +1685,55 @@ void DAVWorker::runCalendars() {
     }
 
     auto local = store->findAllMap<Calendar>(Query().equal("accountId", account->id()), "id");
+    // `local` is indexed with operator[] below, which adds an entry for every calendar this pass
+    // creates, so the set of calendars held before the pass is taken now.
+    set<string> heldBefore {};
+    for (auto & pair : local) {
+        heldBefore.insert(pair.first);
+    }
+
+    // Every response counts as listed, not only those passing the VEVENT filter: a 207 is
+    // per-resource (RFC 4918 section 9.1), so an error propstat is not an unlisted calendar.
+    // The home collection answers for itself too, and never counts.
+    const string homePath = normalizeHref(
+        calendarHomeURL.find("://") == string::npos ? "https://" + calendarHomeURL : calendarHomeURL);
+    set<string> listedIds {};
+    calendarSetDoc->evaluateXPath("//D:response", ([&](xmlNodePtr node) {
+        auto path = calendarSetDoc->nodeContentAtXPath("./D:href/text()", node);
+        // Answered for, but positively not a calendar: Nextcloud lists a deleted calendar in the
+        // home for 30 days with a resourcetype of <nc:deleted-calendar/> instead.
+        bool notACalendar = false;
+        calendarSetDoc->evaluateXPath(
+            "./D:propstat[contains(D:status, ' 200 ')]/D:prop/D:resourcetype[not(caldav:calendar)]",
+            ([&](xmlNodePtr) { notACalendar = true; }), node);
+        if (!path.empty() && normalizeHref(path) != homePath && !notACalendar) {
+            listedIds.insert(MailUtils::idForCalendar(account->id(), path));
+        }
+    }));
+
+    // calPrincipal is the Gmail path's principal; cachedCalPrincipalPath the discovered one.
+    // Exactly one is ever set.
+    const string principalPath = calHost != "" ? normalizeHref(calPrincipal) : cachedCalPrincipalPath;
+
+    // Owners named and none of them ours means the principal is wrong (an alias, or a Workspace
+    // address the server echoes as the primary), so ownership stays unknown for the pass.
+    const string vevent_calendars =
+        "//D:response[./D:propstat/D:prop/caldav:supported-calendar-component-set/caldav:comp[@name='VEVENT']]";
+    map<string, string> ownershipByPath {};
+    bool anyMine = false;
+    bool anyOwnerNamed = false;
+    calendarSetDoc->evaluateXPath(vevent_calendars, ([&](xmlNodePtr node) {
+        auto path = calendarSetDoc->nodeContentAtXPath("./D:href/text()", node);
+        auto ownership = calendarOwnership(calendarSetDoc, node, principalPath);
+        ownershipByPath[path] = ownership;
+        anyMine = anyMine || ownership == "mine";
+        anyOwnerNamed = anyOwnerNamed || !ownership.empty();
+    }));
+    if (anyOwnerNamed && !anyMine) {
+        logger->warn("Server named an owner for every calendar and none is principal '{}'; "
+                     "leaving ownership unknown", principalPath);
+        ownershipByPath.clear();
+    }
 
     // Filter calendars by supported-calendar-component-set to only sync those with VEVENT.
     // This is the RFC 4791 compliant way to discover event calendars, as opposed to
@@ -1432,11 +1741,16 @@ void DAVWorker::runCalendars() {
     // we ensure our subsequent calendar-query requests with <comp-filter name="VEVENT">
     // will succeed. See comment in runForCalendar() for details on server compatibility
     // issues when comp-filter is omitted.
-    calendarSetDoc->evaluateXPath("//D:response[./D:propstat/D:prop/caldav:supported-calendar-component-set/caldav:comp[@name='VEVENT']]", ([&](xmlNodePtr node) {
+    // A calendar collection's resourcetype includes C:calendar (RFC 4791 section 4.2). Nextcloud
+    // keeps a deleted calendar in the home for 30 days as <nc:deleted-calendar/>, still
+    // advertising VEVENT, so the component set alone would bring it back as a live calendar.
+    calendarSetDoc->evaluateXPath("//D:response[./D:propstat/D:prop/D:resourcetype/caldav:calendar]"
+                                  "[./D:propstat/D:prop/caldav:supported-calendar-component-set/caldav:comp[@name='VEVENT']]", ([&](xmlNodePtr node) {
         // Make a few xpath queries relative to the "D:response" calendar node (using "./")
         // to retrieve the attributes we're interested in.
         auto name = calendarSetDoc->nodeContentAtXPath(".//D:displayname/text()", node);
-        auto path = calendarSetDoc->nodeContentAtXPath(".//D:href/text()", node);
+        // Direct child only: DAV:owner nests an href, and nodeContentAtXPath keeps the last match.
+        auto path = calendarSetDoc->nodeContentAtXPath("./D:href/text()", node);
         auto ctag = calendarSetDoc->nodeContentAtXPath(".//cs:getctag/text()", node);
         auto id = MailUtils::idForCalendar(account->id(), path);
 
@@ -1445,14 +1759,12 @@ void DAVWorker::runCalendars() {
         auto description = calendarSetDoc->nodeContentAtXPath(".//caldav:calendar-description/text()", node);
         auto orderStr = calendarSetDoc->nodeContentAtXPath(".//ical:calendar-order/text()", node);
 
-        // Check for write privilege to determine read-only status
-        // Use XPath to look for write elements within current-user-privilege-set
-        // RFC 3744 defines <D:write/> nested within <D:privilege> elements
-        bool hasWritePrivilege = false;
-        calendarSetDoc->evaluateXPath(".//D:current-user-privilege-set//D:write", ([&](xmlNodePtr) {
-            hasWritePrivilege = true;
-        }), node);
-        bool readOnly = !hasWritePrivilege;
+        // Whether a calendar is writable decides whether its UI is interactive, and it comes
+        // from a property servers may omit, so the two log lines below record what the server
+        // said, on discovery and on change, for when the UI is inert.
+        bool advertisedPrivileges = false;
+        bool readOnly = !calendarIsWritable(calendarSetDoc, node, advertisedPrivileges);
+        auto ownership = ownershipByPath.count(path) ? ownershipByPath[path] : "";
 
         shared_ptr<Calendar> calendar = local[id];
         bool needsSync = true;
@@ -1481,6 +1793,13 @@ void DAVWorker::runCalendars() {
             if (calendar->readOnly() != readOnly) {
                 calendar->setReadOnly(readOnly);
                 metadataChanged = true;
+                logger->info("Calendar '{}' is now {}", name, readOnly ? "read-only" : "writable");
+            }
+            // Only overwrite a known answer with another known answer: a server that stops
+            // returning DAV:owner shouldn't erase what it told us last time.
+            if (!ownership.empty() && calendar->ownership() != ownership) {
+                calendar->setOwnership(ownership);
+                metadataChanged = true;
             }
             if (!orderStr.empty()) {
                 try {
@@ -1506,6 +1825,11 @@ void DAVWorker::runCalendars() {
             }
             calendar->setDescription(description);
             calendar->setReadOnly(readOnly);
+            calendar->setOwnership(ownership);
+            const char * writability = readOnly ? "read-only"
+                                     : advertisedPrivileges ? "writable"
+                                     : "writable, server advertises no privilege set";
+            logger->info("Discovered calendar '{}' ({})", name, writability);
             if (!orderStr.empty()) {
                 try {
                     calendar->setOrder(std::stoi(orderStr));
@@ -1541,14 +1865,61 @@ void DAVWorker::runCalendars() {
             }
         }
     }));
+
+    /*
+     Drop calendars the server no longer lists, and their events. A calendar deleted or
+     unshared on the server otherwise stays in the sidebar indefinitely, and its events stay
+     in range queries, counting towards conflicts for a calendar the user cannot see.
+
+     Pruning is only trusted when the listing names at least one calendar already held
+     locally. Reaching here means the multistatus parsed, but a listing that matches nothing
+     we hold is far more likely a change in how the server spells its hrefs (percent-encoding,
+     a trailing slash, an absolute URL, a principal suffix), which changes every id at once,
+     than the user removing every calendar; acting on it would erase the account's calendars
+     and every event, including ones composed here and not yet written to the server.
+     */
+    bool listingMatchesLocal = false;
+    for (auto & id : heldBefore) {
+        if (listedIds.count(id)) {
+            listingMatchesLocal = true;
+            break;
+        }
+    }
+    if (listingMatchesLocal) {
+        for (auto & id : heldBefore) {
+            if (listedIds.count(id)) {
+                continue;
+            }
+            auto calendar = local[id];
+            size_t removed = store->removeCalendarAndEvents(calendar.get());
+            logger->info("Removed calendar '{}' and its {} events; the server no longer lists it",
+                         calendar->name(), removed);
+        }
+    }
 }
 
 void DAVWorker::runForCalendar(string calendarId, string name, string url) {
     // Get time range for filtering events (RFC 4791 section 7.8)
     auto range = getCalendarSyncRange();
 
-    // Remote: href -> etag (from server)
+    // Read before the listing, so storeResource can tell the rows a task writes while it runs.
+    // Local: href -> (icsUID, etag) - for comparison and stable ID lookup
+    CalendarRowEtags listed {};
+    map<string, pair<string, string>> local {};
+    {
+        auto rows = store->findAll<Event>(Query().equal("calendarId", calendarId));
+        listed = etagsByUID(rows);
+        for (auto & row : rows) {
+            if (row->href() != "") {
+                local[normalizeHref(row->href())] = make_pair(row->icsUID(), row->etag());
+            }
+        }
+    }
+
+    // Remote: normalized href -> etag (from server), and the href exactly as the server listed
+    // it, which the multiget must send: normalizeHref's decoding is for comparison only.
     map<string, string> remote {};
+    map<string, string> remoteListedHref {};
     {
         // Request events within the time range. The server expands recurring events
         // and returns any event where at least one instance falls within the range.
@@ -1594,25 +1965,10 @@ void DAVWorker::runForCalendar(string calendarId, string name, string url) {
         eventEtagsDoc->evaluateXPath("//D:response", ([&](xmlNodePtr node) {
             auto etag = eventEtagsDoc->nodeContentAtXPath(".//D:getetag/text()", node);
             auto href = eventEtagsDoc->nodeContentAtXPath(".//D:href/text()", node);
-            remote[normalizeHref(href)] = string(etag.c_str());
+            string key = normalizeHref(href);
+            remote[key] = string(etag.c_str());
+            remoteListedHref[key] = href;
         }));
-    }
-
-    // Local: href -> (icsUID, etag) - for comparison and stable ID lookup
-    map<string, pair<string, string>> local {};
-    {
-        SQLite::Statement findEvents(store->db(), "SELECT data, icsuid, etag FROM Event WHERE calendarId = ?");
-        findEvents.bind(1, calendarId);
-        while (findEvents.executeStep()) {
-            string dataStr = findEvents.getColumn("data").getString();
-            json data = json::parse(dataStr);
-            string href = data.count("href") ? data["href"].get<string>() : "";
-            string icsuid = findEvents.getColumn("icsuid").getString();
-            string etag = findEvents.getColumn("etag").getString();
-            if (href != "") {
-                local[normalizeHref(href)] = make_pair(icsuid, etag);
-            }
-        }
     }
 
     // Identify new, updated, and deleted events by comparing hrefs
@@ -1624,12 +1980,12 @@ void DAVWorker::runForCalendar(string calendarId, string name, string url) {
         auto it = local.find(href);
         if (it == local.end()) {
             // New event - need to fetch
-            neededHrefs.push_back(href);
+            neededHrefs.push_back(remoteListedHref[href]);
             continue;
         }
         if (it->second.second != remoteEtag) {
             // Updated event - etag changed, need to re-fetch
-            neededHrefs.push_back(href);
+            neededHrefs.push_back(remoteListedHref[href]);
         }
     }
     for (auto & pair : local) {
@@ -1662,72 +2018,19 @@ void DAVWorker::runForCalendar(string calendarId, string name, string url) {
     for (auto chunk : MailUtils::chunksOfVector(neededHrefs, 90)) {
         string payload = "";
         for (auto & href : chunk) {
-            payload += "<d:href>" + href + "</d:href>";
+            payload += "<d:href>" + xmlEscape(href) + "</d:href>";
         }
 
         // Fetch the data (rate limiting is now handled in performXMLRequest)
         auto icsDoc = performXMLRequest(url, "REPORT", "<c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag /><c:calendar-data /></d:prop>" + payload + "</c:calendar-multiget>");
 
-        // Phase 1: Parse ICS data OUTSIDE the transaction
-        vector<shared_ptr<ICalendar>> parsedCalendars;
-        vector<ParsedCalEvent> parsedEvents;
-
-        icsDoc->evaluateXPath("//D:response", ([&](xmlNodePtr node) {
-            auto etag = icsDoc->nodeContentAtXPath(".//D:getetag/text()", node);
-            auto icsData = icsDoc->nodeContentAtXPath(".//caldav:calendar-data/text()", node);
-
-            // Skip empty responses (Google sometimes returns empty data)
-            if (etag == "" || icsData == "") {
-                if (etag != "") {
-                    logger->info("Received calendar event {} with an empty body", etag);
-                }
-                return;
-            }
-
-            auto cal = make_shared<ICalendar>(icsData);
-            if (cal->Events.empty()) return;
-            parsedCalendars.push_back(cal);
-
-            auto href = icsDoc->nodeContentAtXPath(".//D:href/text()", node);
-
-            // Process ALL VEVENTs in the ICS file (master + any recurrence exceptions)
-            for (auto icsEvent : cal->Events) {
-                if (icsEvent->DtStart.IsEmpty()) {
-                    logger->info("Received calendar event but it has no start time?\n\n{}\n\n", icsData);
-                    continue;
-                }
-                parsedEvents.push_back({etag, href, icsData, icsEvent});
-            }
-        }));
-
-        // Phase 2: DB operations INSIDE a short transaction
-        {
-            MailStoreTransaction transaction{store, "runForCalendar:insertions"};
-            for (auto & pe : parsedEvents) {
-                string icsUID = pe.icsEvent->UID;
-                string recurrenceId = pe.icsEvent->RecurrenceId;
-
-                // Look up existing event by icsUID + recurrenceId to update in place
-                // Master events have empty recurrenceId, exceptions have the occurrence date
-                auto query = Query().equal("calendarId", calendarId).equal("icsuid", icsUID);
-                if (!recurrenceId.empty()) {
-                    query.equal("recurrenceId", recurrenceId);
-                } else {
-                    query.equal("recurrenceId", "");
-                }
-                auto existing = store->find<Event>(query);
-
-                if (existing) {
-                    existing->applyICSEventData(pe.etag, pe.href, pe.icsData, pe.icsEvent);
-                    store->save(existing.get());
-                } else {
-                    auto event = Event(pe.etag, account->id(), calendarId, pe.icsData, pe.icsEvent);
-                    event.setHref(pe.href);
-                    store->save(&event);
-                }
-            }
-            transaction.commit();
+        // Parse outside the transaction, then store in a short one
+        auto resources = resourcesIn(icsDoc, logger);
+        MailStoreTransaction transaction{store, "runForCalendar:insertions"};
+        for (auto & resource : resources) {
+            storeResource(store, logger, account->id(), calendarId, resource, nullptr, &listed);
         }
+        transaction.commit();
     }
 }
 
@@ -1761,6 +2064,11 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
     vector<string> neededHrefs;
     vector<string> deletedHrefs;
     map<string, pair<string, string>> directData; // href -> (etag, icsData)
+
+    // Read before the listing, so storeResource can tell the rows a task writes while it runs.
+    CalendarRowEtags listed = etagsByUID(store->findAll<Event>(Query().equal("calendarId", calendarId)));
+    vector<string> keptHrefs; // resources storeResource left alone
+    bool deletionLeft = false; // a deletion left alone, which a later pass must list again
 
     // RFC 6578 pagination: loop until we get all results
     // Server returns 507 status when results are truncated
@@ -1894,73 +2202,27 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
         return false;
     }
 
-    // Pre-load all events for this calendar into an in-memory map.
-    // This avoids per-event store->find() queries inside write transactions.
-    // Key: "icsUID\0recurrenceId" (null separator avoids ambiguity)
-    map<string, shared_ptr<Event>> existingEvents;
-    {
-        auto allEvents = store->findAll<Event>(Query().equal("calendarId", calendarId));
-        for (auto & e : allEvents) {
-            string key = e->icsUID() + '\0' + e->recurrenceId();
-            existingEvents[key] = e;
-        }
-    }
+    // A new event is stored only within our time range, so rows outside it don't accumulate as they change
+    auto range = getCalendarSyncRange();
 
     // Process direct data (from incremental sync with full calendar-data)
     if (!directData.empty()) {
-        // Phase 1: Parse ICS data OUTSIDE the transaction
-        vector<shared_ptr<ICalendar>> parsedCalendars;
-        vector<ParsedCalEvent> parsedEvents;
-
+        // Parse outside the transaction, then store in a short one
+        vector<ParsedCalResource> resources;
         for (auto & pair : directData) {
-            string href = pair.first;
             string icsData = pair.second.second;
-            if (icsData == "") continue;
-
             auto cal = make_shared<ICalendar>(icsData);
             if (cal->Events.empty()) continue;
-            parsedCalendars.push_back(cal);
-
-            string etag = pair.second.first;
-            for (auto icsEvent : cal->Events) {
-                if (icsEvent->DtStart.IsEmpty()) continue;
-                parsedEvents.push_back({etag, href, icsData, icsEvent});
-            }
+            resources.push_back({pair.second.first, pair.first, icsData, cal});
         }
 
-        // Phase 2: DB operations INSIDE a short transaction
-        if (!parsedEvents.empty()) {
-            auto range = getCalendarSyncRange();
-            MailStoreTransaction transaction{store, "syncToken:direct"};
-            for (auto & pe : parsedEvents) {
-                string icsUID = pe.icsEvent->UID;
-                string recurrenceId = pe.icsEvent->RecurrenceId;
-
-                // Look up existing event from pre-loaded map
-                string key = icsUID + '\0' + recurrenceId;
-                auto it = existingEvents.find(key);
-                auto existing = (it != existingEvents.end()) ? it->second : nullptr;
-
-                if (existing) {
-                    existing->applyICSEventData(pe.etag, pe.href, pe.icsData, pe.icsEvent);
-                    store->save(existing.get());
-                } else {
-                    // New event from sync-token - only create if within our time range
-                    // This prevents accumulating events outside the range when they're modified
-                    time_t eventStart = pe.icsEvent->DtStart.toUnix();
-                    time_t eventEnd = endOf(pe.icsEvent).toUnix();
-
-                    if (eventOverlapsRange(eventStart, eventEnd, range)) {
-                        auto newEvent = make_shared<Event>(pe.etag, account->id(), calendarId, pe.icsData, pe.icsEvent);
-                        newEvent->setHref(pe.href);
-                        store->save(newEvent.get());
-                        existingEvents[key] = newEvent;
-                    }
-                    // else: quietly ignore - event is outside our sync window
-                }
+        MailStoreTransaction transaction{store, "syncToken:direct"};
+        for (auto & resource : resources) {
+            if (!storeResource(store, logger, account->id(), calendarId, resource, &range, &listed)) {
+                keptHrefs.push_back(resource.href);
             }
-            transaction.commit();
         }
+        transaction.commit();
     }
 
     // Fetch needed items (from initial sync) using multiget in chunks
@@ -1970,67 +2232,25 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
         for (auto chunk : MailUtils::chunksOfVector(neededHrefs, 90)) {
             string payload = "";
             for (auto & icsHref : chunk) {
-                payload += "<d:href>" + icsHref + "</d:href>";
+                payload += "<d:href>" + xmlEscape(icsHref) + "</d:href>";
             }
 
             auto icsDoc = performXMLRequest(url, "REPORT",
                 "<c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
                 "<d:prop><d:getetag /><c:calendar-data /></d:prop>" + payload + "</c:calendar-multiget>");
 
-            // Phase 1: Parse ICS data OUTSIDE the transaction
-            vector<shared_ptr<ICalendar>> parsedCalendars;
-            vector<ParsedCalEvent> parsedEvents;
-
-            icsDoc->evaluateXPath("//D:response", ([&](xmlNodePtr node) {
-                auto etag = icsDoc->nodeContentAtXPath(".//D:getetag/text()", node);
-                auto icsData = icsDoc->nodeContentAtXPath(".//caldav:calendar-data/text()", node);
-                if (icsData == "" || etag == "") return;
-
-                auto cal = make_shared<ICalendar>(icsData);
-                if (cal->Events.empty()) return;
-                parsedCalendars.push_back(cal);
-
-                auto href = icsDoc->nodeContentAtXPath(".//D:href/text()", node);
-
-                for (auto icsEvent : cal->Events) {
-                    if (icsEvent->DtStart.IsEmpty()) continue;
-                    parsedEvents.push_back({etag, href, icsData, icsEvent});
-                }
-            }));
-
-            // Phase 2: DB operations INSIDE a short transaction
-            auto range = getCalendarSyncRange();
+            auto resources = resourcesIn(icsDoc, logger);
             MailStoreTransaction transaction{store, "syncToken:multiget"};
-            for (auto & pe : parsedEvents) {
-                string icsUID = pe.icsEvent->UID;
-                string recurrenceId = pe.icsEvent->RecurrenceId;
-
-                // Look up existing event from pre-loaded map
-                string key = icsUID + '\0' + recurrenceId;
-                auto it = existingEvents.find(key);
-                auto existing = (it != existingEvents.end()) ? it->second : nullptr;
-
-                if (existing) {
-                    existing->applyICSEventData(pe.etag, pe.href, pe.icsData, pe.icsEvent);
-                    store->save(existing.get());
-                } else {
-                    // New event - only create if within our time range
-                    time_t eventStart = pe.icsEvent->DtStart.toUnix();
-                    time_t eventEnd = endOf(pe.icsEvent).toUnix();
-
-                    if (eventOverlapsRange(eventStart, eventEnd, range)) {
-                        auto newEvent = make_shared<Event>(pe.etag, account->id(), calendarId, pe.icsData, pe.icsEvent);
-                        newEvent->setHref(pe.href);
-                        store->save(newEvent.get());
-                        existingEvents[key] = newEvent;
-                    }
+            for (auto & resource : resources) {
+                if (!storeResource(store, logger, account->id(), calendarId, resource, &range, &listed)) {
+                    keptHrefs.push_back(resource.href);
                 }
             }
             transaction.commit();
         }
     }
 
-    // Delete removed items - identify deletions outside the transaction, then remove inside
+    // Delete removed items
     if (!deletedHrefs.empty()) {
         // Build a set of normalized hrefs for O(1) lookup
         set<string> deletedHrefSet;
@@ -2038,25 +2258,44 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
             deletedHrefSet.insert(normalizeHref(href));
         }
 
-        // Use the pre-loaded existingEvents map to find events to delete by href.
-        // href is in the JSON data column (not directly queryable), so we scan the map.
+        // href is in the JSON data column (not directly queryable), so the calendar's rows are scanned
+        // for the UIDs deleted, outside the write lock. Those UIDs' rows are judged as they stand in
+        // the transaction: a task's read-back during the pass can add an exception row. A UID a task
+        // wrote since the listing is left alone, as storeResource leaves it.
+        set<string> deletedUIDSet;
+        for (auto & e : store->findAll<Event>(Query().equal("calendarId", calendarId))) {
+            if (deletedHrefSet.count(normalizeHref(e->href()))) deletedUIDSet.insert(e->icsUID());
+        }
+        vector<string> deletedUIDs(deletedUIDSet.begin(), deletedUIDSet.end());
+        MailStoreTransaction transaction{store, "syncToken:deletions"};
+        vector<shared_ptr<Event>> rows;
+        for (auto & chunk : MailUtils::chunksOfVector(deletedUIDs, 500)) {
+            auto chunkRows = store->findAll<Event>(Query().equal("calendarId", calendarId).equal("icsuid", chunk));
+            rows.insert(rows.end(), chunkRows.begin(), chunkRows.end());
+        }
+        CalendarRowEtags current = etagsByUID(rows);
+        auto writtenSinceListing = [&](const string & uid) {
+            auto before = listed.count(uid) ? listed.at(uid) : map<string, string>{};
+            return current[uid] != before;
+        };
         vector<shared_ptr<Event>> eventsToDelete;
         set<string> deletedMasterUIDs;
 
-        for (auto & pair : existingEvents) {
-            auto & e = pair.second;
-            if (deletedHrefSet.count(normalizeHref(e->href()))) {
-                if (e->recurrenceId().empty()) {
-                    deletedMasterUIDs.insert(e->icsUID());
-                }
-                eventsToDelete.push_back(e);
+        for (auto & e : rows) {
+            if (!deletedHrefSet.count(normalizeHref(e->href()))) continue;
+            if (writtenSinceListing(e->icsUID())) {
+                deletionLeft = true;
+                continue;
             }
+            if (e->recurrenceId().empty()) {
+                deletedMasterUIDs.insert(e->icsUID());
+            }
+            eventsToDelete.push_back(e);
         }
 
         // Cascade: remove exceptions whose master was deleted
         if (!deletedMasterUIDs.empty()) {
-            for (auto & pair : existingEvents) {
-                auto & e = pair.second;
+            for (auto & e : rows) {
                 if (deletedHrefSet.count(normalizeHref(e->href()))) continue;
                 if (!e->recurrenceId().empty() && deletedMasterUIDs.count(e->icsUID())) {
                     eventsToDelete.push_back(e);
@@ -2064,16 +2303,37 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
             }
         }
 
-        // Short transaction: only remove() calls
-        MailStoreTransaction transaction{store, "syncToken:deletions"};
         for (auto & e : eventsToDelete) {
             store->remove(e.get());
         }
         transaction.commit();
     }
 
+    // A resource left alone holds a task's write, but the listing's copy can also hold a later change
+    // by another client, which the next sync wouldn't list once the token moves past it. Each is read
+    // again now, and stored unless a task wrote it again meanwhile; then the token is held instead.
+    bool keptAgain = false;
+    if (!keptHrefs.empty()) {
+        CalendarRowEtags current = etagsByUID(store->findAll<Event>(Query().equal("calendarId", calendarId)));
+        string payload = "";
+        for (auto & icsHref : keptHrefs) {
+            payload += "<d:href>" + xmlEscape(icsHref) + "</d:href>";
+        }
+        auto icsDoc = performXMLRequest(url, "REPORT",
+            "<c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
+            "<d:prop><d:getetag /><c:calendar-data /></d:prop>" + payload + "</c:calendar-multiget>");
+        auto resources = resourcesIn(icsDoc, logger);
+        MailStoreTransaction transaction{store, "syncToken:kept"};
+        for (auto & resource : resources) {
+            keptAgain |= !storeResource(store, logger, account->id(), calendarId, resource, &range, &current);
+        }
+        transaction.commit();
+    }
+
     // Store final sync-token for next sync
-    if (syncToken != "" && syncToken != calendar->syncToken()) {
+    if (keptAgain || deletionLeft) {
+        logger->info("Not storing sync-token: a kept event is listed again on the next sync");
+    } else if (syncToken != "" && syncToken != calendar->syncToken()) {
         calendar->setSyncToken(syncToken);
         store->save(calendar.get());
         logger->info("Stored new sync-token for calendar");
@@ -2117,25 +2377,28 @@ shared_ptr<DavXML> DAVWorker::performXMLRequest(string _url, string method, stri
     //   curl_easy_setopt(curl_handle, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     // for detected Baikal servers (hostname containing "baikal").
 
-    struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, getAuthorizationHeader().c_str());
-    headers = curl_slist_append(headers, "Prefer: return-minimal");
-    headers = curl_slist_append(headers, "Content-Type: application/xml; charset=utf-8");
+    // Note: fetched before allocating requestData, because an OAuth token refresh can throw.
+    string authorization = getAuthorizationHeader();
+    CurlRequestData *requestData = new CurlRequestData();
+    requestData->headers = curl_slist_append(requestData->headers, authorization.c_str());
+    requestData->headers = curl_slist_append(requestData->headers, "Prefer: return-minimal");
+    requestData->headers = curl_slist_append(requestData->headers, "Content-Type: application/xml; charset=utf-8");
     // Note: Do NOT set Accept: text/vcard here. WebDAV REPORT/PROPFIND responses are always
     // XML (207 Multi-Status). Setting Accept: text/vcard confuses some servers into returning
     // raw vCard text or an empty multistatus instead of the expected XML response. The vCard
     // format preference for embedded carddav:address-data should be set via XML request body
     // attributes, not via the HTTP Accept header.
     string depthHeader = "Depth: " + depth;
-    headers = curl_slist_append(headers, depthHeader.c_str());
+    requestData->headers = curl_slist_append(requestData->headers, depthHeader.c_str());
 
-    CURL * curl_handle = curl_easy_init();
+    CURL * curl_handle = CreateCurlHandle();
     const char * payloadChars = payload.c_str();
     curl_easy_setopt(curl_handle, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl_handle, CURLOPT_CONNECTTIMEOUT, 40);
     curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, method.c_str());
-    curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, requestData->headers);
     curl_easy_setopt(curl_handle, CURLOPT_POSTFIELDS, payloadChars);
+    curl_easy_setopt(curl_handle, CURLOPT_PRIVATE, requestData);
 
     // Capture response headers for Retry-After extraction
     capturedHeaders.clear();
@@ -2143,6 +2406,7 @@ shared_ptr<DavXML> DAVWorker::performXMLRequest(string _url, string method, stri
 
     try {
         string result = PerformRequest(curl_handle);
+        CleanupCurlRequest(curl_handle);
         recordRequestSuccess();
         return make_shared<DavXML>(result, url);
     } catch (const SyncException& e) {
@@ -2150,7 +2414,7 @@ shared_ptr<DavXML> DAVWorker::performXMLRequest(string _url, string method, stri
         // The exception key format is "Invalid Response Code: XXX"
         if (e.key.find("429") != string::npos || e.key.find("503") != string::npos) {
             int httpCode = (e.key.find("429") != string::npos) ? 429 : 503;
-            string retryAfter = extractHeader(capturedHeaders, "Retry-After");
+            string retryAfter = HTTPHeaderValue(capturedHeaders, "Retry-After");
             recordRateLimitResponse(httpCode, retryAfter);
         }
         throw;
@@ -2160,55 +2424,210 @@ shared_ptr<DavXML> DAVWorker::performXMLRequest(string _url, string method, stri
 string DAVWorker::performVCardRequest(string _url, string method, string vcard, ETAG existingEtag) {
     string url = _url.find("http") != 0 ? "https://" + _url : _url;
     
-    struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, getAuthorizationHeader().c_str());
-    headers = curl_slist_append(headers, "Content-Type: text/vcard; charset=utf-8");
-    headers = curl_slist_append(headers, "Accept: text/vcard; version=4.0");
+    // Note: fetched before allocating requestData, because an OAuth token refresh can throw.
+    string authorization = getAuthorizationHeader();
+    CurlRequestData *requestData = new CurlRequestData();
+    requestData->headers = curl_slist_append(requestData->headers, authorization.c_str());
+    requestData->headers = curl_slist_append(requestData->headers, "Content-Type: text/vcard; charset=utf-8");
+    requestData->headers = curl_slist_append(requestData->headers, "Accept: text/vcard; version=4.0");
     if (existingEtag != "") {
         string etagHeader = "If-Match: " + existingEtag;
-        headers = curl_slist_append(headers, etagHeader.c_str());
+        requestData->headers = curl_slist_append(requestData->headers, etagHeader.c_str());
     }
 
-    CURL * curl_handle = curl_easy_init();
+    CURL * curl_handle = CreateCurlHandle();
     const char * payloadChars = vcard.c_str();
     curl_easy_setopt(curl_handle, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl_handle, CURLOPT_CONNECTTIMEOUT, 40);
     curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, method.c_str());
-    curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, requestData->headers);
     curl_easy_setopt(curl_handle, CURLOPT_POSTFIELDS, payloadChars);
+    curl_easy_setopt(curl_handle, CURLOPT_PRIVATE, requestData);
     
-    logger->info("{}: {} {}", _url, vcard, existingEtag);
+    if (MailUtils::isVerboseLoggingEnabled()) {
+        logger->info("{}: {} {}", _url, vcard, existingEtag);
+    } else {
+        logger->info("{}: {} bytes etag:{}", _url, vcard.size(), existingEtag);
+    }
     string result = PerformRequest(curl_handle);
+    CleanupCurlRequest(curl_handle);
     return result;
 }
 
 string DAVWorker::performICSRequest(string _url, string method, string icsData, ETAG existingEtag) {
     string url = _url.find("http") != 0 ? "https://" + _url : _url;
 
-    struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, getAuthorizationHeader().c_str());
-    headers = curl_slist_append(headers, "Content-Type: text/calendar; charset=utf-8");
+    // Note: fetched before allocating requestData, because an OAuth token refresh can throw.
+    string authorization = getAuthorizationHeader();
+    CurlRequestData *requestData = new CurlRequestData();
+    requestData->headers = curl_slist_append(requestData->headers, authorization.c_str());
+    requestData->headers = curl_slist_append(requestData->headers, "Content-Type: text/calendar; charset=utf-8");
 
     if (existingEtag != "") {
         // For updates, use If-Match to ensure we don't overwrite concurrent changes
         string etagHeader = "If-Match: " + existingEtag;
-        headers = curl_slist_append(headers, etagHeader.c_str());
+        requestData->headers = curl_slist_append(requestData->headers, etagHeader.c_str());
     }
 
-    CURL * curl_handle = curl_easy_init();
+    CURL * curl_handle = CreateCurlHandle();
     const char * payloadChars = icsData.c_str();
     curl_easy_setopt(curl_handle, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl_handle, CURLOPT_CONNECTTIMEOUT, 40);
     curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, method.c_str());
-    curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, requestData->headers);
     curl_easy_setopt(curl_handle, CURLOPT_POSTFIELDS, payloadChars);
+    curl_easy_setopt(curl_handle, CURLOPT_PRIVATE, requestData);
 
-    logger->info("performICSRequest: {} {} etag:{}, data: {}", method, _url, existingEtag, icsData);
+    // The ICS body carries the event's title, attendees and description, so it only goes to
+    // the log when the user has explicitly turned on verbose logging to debug a sync problem.
+    if (MailUtils::isVerboseLoggingEnabled()) {
+        logger->info("performICSRequest: {} {} etag:{}, data: {}", method, _url, existingEtag, icsData);
+    } else {
+        logger->info("performICSRequest: {} {} etag:{}, {} bytes", method, _url, existingEtag, icsData.size());
+    }
     string result = PerformRequest(curl_handle);
+    CleanupCurlRequest(curl_handle);
     return result;
 }
 
-void DAVWorker::writeAndResyncEvent(shared_ptr<Event> event) {
+// Reads the resource at `href` and stores it in the rows of its UID, as a sync would. Returns
+// false when the server returned no copy of it.
+bool DAVWorker::storeServerCopy(const string & calendarId, const string & calendarUrl, const string & href) {
+    auto icsDoc = performXMLRequest(calendarUrl, "REPORT",
+        "<c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
+        "<d:prop><d:getetag /><c:calendar-data /></d:prop>"
+        "<d:href>" + xmlEscape(href) + "</d:href>"
+        "</c:calendar-multiget>");
+    auto resources = resourcesIn(icsDoc, logger);
+    MailStoreTransaction transaction{store, "storeServerCopy"};
+    for (auto & resource : resources) {
+        storeResource(store, logger, account->id(), calendarId, resource, nullptr, nullptr);
+        logger->info("- Stored the server's copy of {} (etag {})", href, resource.etag);
+    }
+    transaction.commit();
+    return !resources.empty();
+}
+
+// Each ATTENDEE's PARTSTAT, keyed by occurrence (its RECURRENCE-ID, "" for the series) and address.
+static map<string, string> answersIn(const string & ics) {
+    map<string, string> answers;
+    for (const auto & vevent : GraphICS::veventsOf(ics)) {
+        string occurrence = vevent.property("RECURRENCE-ID").value;
+        for (const auto & property : vevent.properties) {
+            if (property.name != "ATTENDEE") continue;
+            string partstat = lowercased(property.param("PARTSTAT"));
+            answers[occurrence + " " + lowercased(property.calAddress())] = partstat == "" ? "needs-action" : partstat;
+        }
+    }
+    return answers;
+}
+
+// Whether `stored` puts one of `ownAddresses` back at NEEDS-ACTION where `written` answered. Other
+// attendees are left out: a scheduling server can answer for them, as a room auto-accepts.
+static bool ownAnswerReset(const string & written, const string & stored, const set<string> & ownAddresses) {
+    set<string> own;
+    for (const auto & address : ownAddresses) own.insert(lowercased(address));
+    auto storedAnswers = answersIn(stored);
+    for (const auto & [key, partstat] : answersIn(written)) {
+        if (!own.count(key.substr(key.find(' ') + 1)) || partstat == "needs-action") continue;
+        auto it = storedAnswers.find(key);
+        if (it != storedAnswers.end() && it->second == "needs-action") return true;
+    }
+    return false;
+}
+
+// Whether a request failed with a refusal that holds on retry: a 4xx other than 408 (timeout) and
+// 429 (rate limit). A network error or a 5xx says nothing about whether the server took the write.
+static bool refusedByServer(const SyncException & e) {
+    const string prefix = "Invalid Response Code: ";
+    if (e.key.rfind(prefix, 0) != 0) return false;
+    int status = atoi(e.key.c_str() + prefix.size());
+    return status >= 400 && status < 500 && status != 408 && status != 429;
+}
+
+// A resource (calendar id and UID, which name one resource: RFC 4791 section 4.1) -> the etag of the
+// copy our last write to it left. Not keyed by URL: a server can spell the href it stores differently
+// from the one a new event was PUT to (iCloud returns "@" as "%40").
+static mutex ownWritesMtx;
+static map<string, string> ownWrites;
+
+static string resourceKey(shared_ptr<Event> event) {
+    return event->calendarId() + " " + event->icsUID();
+}
+
+static void recordOwnWrite(shared_ptr<Event> event, const string & etag) {
+    lock_guard<mutex> lock(ownWritesMtx);
+    ownWrites[resourceKey(event)] = etag;
+}
+
+static bool isOwnWrite(shared_ptr<Event> event, const string & etag) {
+    lock_guard<mutex> lock(ownWritesMtx);
+    auto it = ownWrites.find(resourceKey(event));
+    return it != ownWrites.end() && it->second == etag;
+}
+
+/*
+ Gmail keeps an emailed invitation that the account's "Add invitations to my calendar" setting holds
+ back as a hidden private copy. CalDAV neither lists it nor takes a new resource with its UID (a 400
+ with an empty DAV:error, measured November 2026); only the Calendar API's showHiddenInvitations finds
+ it. Answering it there, as Gmail's own RSVP buttons do, puts it on the calendar. The client has
+ emailed its REPLY already, so Google is asked not to send one too. Returns whether a copy took the
+ answer `icsData` gives us.
+*/
+bool DAVWorker::answerHiddenInvitation(shared_ptr<Calendar> calendar, shared_ptr<Event> event, const string & icsData, const set<string> & ownAddresses) {
+    if (account->provider() != "gmail") return false;
+
+    // The series' answer, given to every copy Google returns. An invitation to one occurrence has none
+    // and keeps the refusal: answering its copies here would answer the whole series.
+    auto answers = answersIn(icsData);
+    string status;
+    for (const auto & address : ownAddresses) {
+        auto it = answers.find(" " + lowercased(address));
+        if (it != answers.end() && (it->second == "accepted" || it->second == "tentative")) status = it->second;
+    }
+    if (status == "") return false;
+
+    // A Google calendar's CalDAV path is /caldav/v2/<calendar id, percent-encoded>/events/.
+    const string prefix = "/caldav/v2/";
+    string path = calendar->path();
+    string calendarId = path.substr(prefix.size(), path.find('/', prefix.size()) - prefix.size());
+    string eventsUrl = "https://www.googleapis.com/calendar/v3/calendars/" + calendarId + "/events";
+
+    bool answered = false;
+    try {
+        string authorization = "Bearer " + SharedXOAuth2TokenManager()->partsForAccount(account).accessToken;
+        json found = PerformJSONRequest(CreateJSONRequest(eventsUrl + "?showHiddenInvitations=true&iCalUID=" + URLEscape(event->icsUID()), "GET", authorization));
+        for (auto & item : found["items"]) {
+            json attendees = item["attendees"];
+            bool invited = false;
+            for (auto & attendee : attendees) {
+                if (attendee.value("self", false)) {
+                    attendee["responseStatus"] = status;
+                    invited = true;
+                }
+            }
+            if (!invited) continue;
+            string patch = json{{"attendees", attendees}}.dump();
+            PerformJSONRequest(CreateJSONRequest(eventsUrl + "/" + item["id"].get<string>() + "?sendUpdates=none", "PATCH", authorization, patch.c_str()));
+            answered = true;
+        }
+    } catch (std::exception & ex) {
+        logger->warn("-X Could not answer a hidden invitation for {}: {}", event->icsUID(), ex.what());
+    }
+    if (answered) {
+        logger->info("- Answered the hidden invitation for {} through the Calendar API ({})", event->icsUID(), status);
+    }
+    return answered;
+}
+
+/*
+ Writes `icsData`, the edit a task made on the server copy with etag `baseEtag`. A PUT replaces the
+ whole resource, so it goes over that copy or over one our own earlier write left (the second of two
+ quick edits is made on the first, before the first's read-back). Any other copy holds a change the
+ edit was not made on, as when a sync stores an organizer's update between the task's phases, and the
+ write is refused as an etag-conflict rather than put over it.
+*/
+void DAVWorker::writeAndResyncEvent(shared_ptr<Event> event, const string & icsData, const string & baseEtag, const set<string> & ownAddresses) {
     // 1. Find the calendar to get its URL
     auto calendar = store->find<Calendar>(Query().equal("id", event->calendarId()));
     if (!calendar) {
@@ -2216,7 +2635,6 @@ void DAVWorker::writeAndResyncEvent(shared_ptr<Event> event) {
     }
 
     string calendarUrl = resolvedCalendarURL(calendar->path());
-    string icsData = event->icsData();
     string href = event->href();
     string existingEtag = event->etag();
 
@@ -2227,63 +2645,69 @@ void DAVWorker::writeAndResyncEvent(shared_ptr<Event> event) {
     }
 
     string fullUrl = replacePath(calendarUrl, href);
+    if (existingEtag != baseEtag && !isOwnWrite(event, existingEtag)) {
+        logger->info("- {} changed on the server since the edit was made (etag {}, now {})", href, baseEtag, existingEtag);
+        throw SyncException("etag-conflict", "Event was modified by another client. Please refresh and try again.", false);
+    }
 
     // 3. Perform PUT request (create or update)
     try {
         performICSRequest(fullUrl, "PUT", icsData, existingEtag);
     } catch (SyncException & e) {
-        if (e.key.find("412") != string::npos) {
-            // Precondition failed - etag conflict, throw a more descriptive error
-            throw SyncException("etag-conflict", "Event was modified by another client. Please refresh and try again.", false);
+        bool refusedNewEvent = refusedByServer(e) && event->href() == "" && existingEtag == "";
+        if (!refusedNewEvent || !answerHiddenInvitation(calendar, event, icsData, ownAddresses)) {
+            // The rows still hold the edit the server refused, and a refusal leaves the calendar's ctag
+            // unchanged, so no sync would replace them. They take the server's copy back; when the server
+            // refused a new event, rows it never held are removed, which no sync would do. Rows with an
+            // href or etag came from the server: a new occurrence row can join a series held at an href
+            // other than the one tried. A new event that failed for another reason keeps its rows.
+            try {
+                bool held = storeServerCopy(event->calendarId(), calendarUrl, href);
+                if (!held && refusedNewEvent) {
+                    MailStoreTransaction transaction{store, "writeAndResyncEvent"};
+                    for (auto & row : store->findAll<Event>(Query().equal("calendarId", event->calendarId()).equal("icsuid", event->icsUID()))) {
+                        if (row->href() == "" && row->etag() == "") store->remove(row.get());
+                    }
+                    transaction.commit();
+                }
+            } catch (std::exception & ex) {
+                logger->warn("-X Could not read event {} back: {}", href, ex.what());
+            }
+            if (e.key.find("412") != string::npos) {
+                // Precondition failed - etag conflict, throw a more descriptive error
+                throw SyncException("etag-conflict", "Event was modified by another client. Please refresh and try again.", false);
+            }
+            throw;
         }
-        throw;
     }
 
-    // 4. Read back the event to get the server's version (with new etag)
-    auto icsDoc = performXMLRequest(calendarUrl, "REPORT",
-        "<c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
-        "<d:prop><d:getetag /><c:calendar-data /></d:prop>"
-        "<d:href>" + href + "</d:href>"
-        "</c:calendar-multiget>");
+    // 4. Read back the server's version (with its new etag) into every row of the series, so the
+    // exceptions this write added or dropped show without waiting for the next sync.
+    if (!storeServerCopy(event->calendarId(), calendarUrl, href)) {
+        logger->warn("Event syncback: received empty response from server");
+        return;
+    }
+    auto stored = store->find<Event>(Query().equal("id", event->id()));
 
-    // 5. Parse response and update local event
-    // Note: Event ID is now based on icsUID + recurrenceId (stable), so no ID regeneration is needed
-    icsDoc->evaluateXPath("//D:response", ([&](xmlNodePtr node) {
-        auto newEtag = icsDoc->nodeContentAtXPath(".//D:getetag/text()", node);
-        auto icsResponse = icsDoc->nodeContentAtXPath(".//caldav:calendar-data/text()", node);
-        auto hrefResponse = icsDoc->nodeContentAtXPath(".//D:href/text()", node);
-
-        if (icsResponse != "" && newEtag != "") {
-            ICalendar cal(icsResponse);
-            if (!cal.Events.empty()) {
-                // Find the VEVENT that matches the event we're syncing (by recurrenceId)
-                // Server response may contain master + exceptions in one ICS file
-                string eventRecurrenceId = event->recurrenceId();
-                ICalendarEvent* matchingEvent = nullptr;
-
-                for (auto icsEvent : cal.Events) {
-                    if (icsEvent->RecurrenceId == eventRecurrenceId) {
-                        matchingEvent = icsEvent;
-                        break;
-                    }
-                }
-
-                // Fall back to first event if no match (e.g., new master event)
-                if (!matchingEvent) {
-                    matchingEvent = cal.Events.front();
-                }
-
-                // Update local event with server data
-                event->applyICSEventData(newEtag, hrefResponse, icsResponse, matchingEvent);
-                event->_data["icsuid"] = matchingEvent->UID;
-
-                store->save(event.get());
-                logger->info("Event syncback complete. New etag: {}", newEtag);
-            }
-        } else {
-            logger->warn("Event syncback: received empty response from server");
+    // 5. Yahoo stores a new resource with every ATTENDEE at NEEDS-ACTION whatever the PUT said, and
+    // keeps an answer only when it is written over the stored resource (measured October 2026;
+    // SCHEDULE-AGENT=CLIENT, METHOD and STATUS make no difference). A created copy that lost our
+    // answer is written once more over the copy the server holds. The event exists either way, so a
+    // failure here loses only the answer and the task still succeeds.
+    if (existingEtag == "" && stored && ownAnswerReset(icsData, stored->icsData(), ownAddresses)) {
+        logger->info("- {} reset the answer it was created with; writing it again", href);
+        try {
+            performICSRequest(fullUrl, "PUT", icsData, stored->etag());
+            storeServerCopy(event->calendarId(), calendarUrl, href);
+            stored = store->find<Event>(Query().equal("id", event->id()));
+        } catch (std::exception & ex) {
+            logger->warn("-X Could not write the answer to {} again: {}", href, ex.what());
         }
-    }));
+    }
+    if (stored) {
+        recordOwnWrite(event, stored->etag());
+    }
+    logger->info("Event syncback complete.");
 }
 
 void DAVWorker::deleteEvent(shared_ptr<Event> event) {
@@ -2295,22 +2719,38 @@ void DAVWorker::deleteEvent(shared_ptr<Event> event) {
 
     string href = event->href();
 
-    // 2. If no href stored, reconstruct it using the icsUID.
+    // 2. If no href stored, reconstruct the one writeAndResyncEvent would have used.
     if (href == "") {
-        if (event->icsUID().empty()) {
-            throw SyncException("no-href", "Cannot delete event without href or icsUID", false);
-        }
         href = hrefForNewEvent(calendar->path(), event);
+    }
+
+    // 3. A series and its RECURRENCE-ID exceptions share one resource, so a DELETE here takes
+    // the whole series; one occurrence is removed by a PUT that adds an EXDATE instead.
+    if (!event->recurrenceId().empty()) {
+        size_t vevents = 0;
+        ICalendar resource(event->icsData());
+        for (auto & vevent : resource.Events) {
+            if (vevent->UID == event->icsUID()) vevents++;
+        }
+        // Sibling rows too, in case ingestion skipped a VEVENT (one with no DTSTART).
+        auto siblings = store->findAll<Event>(
+            Query().equal("calendarId", event->calendarId()).equal("icsuid", event->icsUID()));
+        if (vevents > 1 || siblings.size() > 1) {
+            throw SyncException("shared-resource",
+                                "Cannot delete a single occurrence by removing its calendar "
+                                "resource; the rest of the series shares it",
+                                false);
+        }
     }
 
     string calendarUrl = resolvedCalendarURL(calendar->path());
     string fullUrl = replacePath(calendarUrl, href);
 
-    // 3. Perform DELETE request with If-Match header if we have an etag
+    // 4. Perform DELETE request with If-Match header if we have an etag
     string existingEtag = event->etag();
     performICSRequest(fullUrl, "DELETE", "", existingEtag);
 
-    // 4. Remove from local database
+    // 5. Remove from local database, only now that the server has accepted
     store->remove(event.get());
     logger->info("Event deleted successfully: {}", href);
 }

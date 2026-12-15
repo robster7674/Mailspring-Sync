@@ -17,8 +17,10 @@
 #include "Message.hpp"
 #include "MailUtils.hpp"
 #include "DAVWorker.hpp"
+#include "MicrosoftCalendarWorker.hpp"
 #include "DAVUtils.hpp"
 #include "GoogleContactsWorker.hpp"
+#include "MicrosoftContactsWorker.hpp"
 #include "File.hpp"
 #include "ContactGroup.hpp"
 #include "Event.hpp"
@@ -27,12 +29,19 @@
 #include "ProgressCollectors.hpp"
 #include "SyncException.hpp"
 #include "NetworkRequestUtils.hpp"
+#include "XOAuth2TokenManager.hpp"
+#include "strlib.h"
 
 #include <sstream>
 #include <algorithm>
+#include <set>
+#include <deque>
+#include <exception>
 #include <iomanip>
 #include <thread>
+#include <filesystem>
 #include <chrono>
+#include <mutex>
 
 #if defined(_MSC_VER)
 #include <direct.h>
@@ -64,17 +73,196 @@ static void setFileModificationTime(const string & filepath, time_t timestamp) {
 #endif
 }
 
-// A helper function that can move messages between folders and update the provided
-// messages remoteUIDs, even if UIDPLUS and/or MOVE extensions are not present.
+struct PlacementMove {
+    Placement placement;
+    string destFolderId;
+};
 
-void _moveMessagesResilient(IMAPSession * session, String * path, Folder * destFolder, IndexSet * uids, vector<shared_ptr<Message>> messages) {
+static IndexSet * _uidsOf(vector<TaskPlacement *> & items) {
+    IndexSet * uids = IndexSet::indexSet();
+    for (auto item : items) {
+        uids->addIndex(item->placement.remoteUID);
+    }
+    return uids;
+}
+
+static vector<string> _labelsOf(const Placement & p) {
+    vector<string> labels;
+    for (auto & l : p.labels) {
+        labels.push_back(l.get<string>());
+    }
+    return labels;
+}
+
+static json _clientVisibleState(Message & msg) {
+    return json{
+        {"folders", msg.folders()},
+        {"labels", msg.labels()},
+        {"unread", msg.isUnread()},
+        {"starred", msg.isStarred()},
+        {"draft", msg.isDraft()},
+    };
+}
+
+/*
+ A flag task whose STORE failed leaves its copies with the user's new flags while the server
+ keeps the old ones, and on a CONDSTORE server the copy's modseq never changed, so
+ CHANGEDSINCE never reports it again. Zeroing SyncWorker's LS_LAST_DEEP makes the background
+ worker's next pass run the full-folder attributes scan, which compares flags.
+
+ saveFolderStatus writes only this key over the current row, and the background worker's
+ own saveFolderStatus writes only keys its pass changed, so the reset survives unless that
+ pass ran the full scan itself.
+ */
+static void _rescanFoldersForFlags(MailStore * store, string accountId, const map<string, vector<TaskPlacement *>> & itemsByFolder) {
+    for (auto & pair : itemsByFolder) {
+        auto folder = store->find<Folder>(Query().equal("accountId", accountId).equal("id", pair.first));
+        if (folder == nullptr) {
+            continue;
+        }
+        json initialStatus = folder->localStatus();
+        folder->localStatus()[LS_LAST_DEEP] = 0;
+        store->saveFolderStatus(folder.get(), initialStatus);
+    }
+}
+
+/*
+ The UID each item's copy received in `dest`, aligned with `items` (0 when unknown). Copies
+ are matched to UIDs by message id, which does not depend on the folder: the headers of the
+ COPYUID destination set are fetched when the server returns one, and of the newest UIDs in
+ `dest` otherwise.
+
+ COPYUID is not trusted as a pairing. RFC 4315 §3 makes it one, but Yahoo answers a
+ multi-message UID MOVE with ascending source and destination ranges while assigning a
+ permutation of the destination range (observed on a live Yahoo account, 2026-09-24).
+ A single-message COPYUID cannot be permuted and is used as is.
+ */
+static vector<uint32_t> _resolveNewUIDs(IMAPSession * session, HashMap * uidmap, Folder & dest, vector<TaskPlacement *> & items) {
+    vector<uint32_t> result(items.size(), 0);
+    ErrorCode err = ErrorCode::ErrorNone;
+    String * destPath = AS_MCSTR(dest.path());
+
+    if (items.size() == 1 && uidmap != nullptr && uidmap->count() == 1) {
+        Value * newUID = (Value *)uidmap->objectForKey(Value::valueWithUnsignedLongValue(items[0]->placement.remoteUID));
+        if (newUID) {
+            result[0] = (uint32_t)newUID->unsignedLongValue();
+            return result;
+        }
+    }
+
+    set<uint32_t> copied;
+    if (uidmap != nullptr) {
+        Array * values = uidmap->allValues();
+        for (unsigned int ii = 0; ii < values->count(); ii++) {
+            copied.insert((uint32_t)((Value *)values->objectAtIndex(ii))->unsignedLongValue());
+        }
+    }
+
+    IndexSet * candidates = IndexSet::indexSet();
+    if (!copied.empty()) {
+        for (uint32_t uid : copied) {
+            candidates->addIndex(uid);
+        }
+    } else {
+        auto status = session->folderStatus(destPath, &err);
+        if (status == nullptr) {
+            return result;
+        }
+        // Moves append at the top of the destination; twice the item count covers gaps in
+        // UID assignment without underflowing below 1.
+        uint32_t uidNext = status->uidNext();
+        uint32_t searchRange = (uint32_t)items.size() * 2;
+        uint32_t min = (uidNext > searchRange) ? (uidNext - searchRange) : 1;
+        candidates->addRange(RangeMake(min, UINT64_MAX));
+    }
+
+    IMAPMessagesRequestKind kind = MailUtils::messagesRequestKindFor(session->storedCapabilities(), true);
+    Array * fetched = session->fetchMessagesByUID(destPath, kind, candidates, nullptr, &err);
+    if (fetched == nullptr) {
+        return result;
+    }
+    // Several copies of one message (Exchange duplicates) arrive as several UIDs that
+    // hash to the same id; each moved copy takes one so no two commit to the same UID.
+    map<string, deque<uint32_t>> uidsById;
+    for (unsigned int ii = 0; ii < fetched->count(); ii++) {
+        IMAPMessage * m = (IMAPMessage *)fetched->objectAtIndex(ii);
+        uidsById[MailUtils::idForMessage(dest.accountId(), dest.path(), m)].push_back(m->uid());
+    }
+    for (auto & pair : uidsById) {
+        std::sort(pair.second.begin(), pair.second.end());
+    }
+    vector<size_t> unmatched;
+    size_t unpaired = 0;
+    for (size_t i = 0; i < items.size(); i++) {
+        auto it = uidsById.find(items[i]->message->id());
+        if (it == uidsById.end() || it->second.empty()) {
+            unmatched.push_back(i);
+            continue;
+        }
+        result[i] = it->second.front();
+        it->second.pop_front();
+        copied.erase(result[i]);
+        if (uidmap != nullptr) {
+            Value * paired = (Value *)uidmap->objectForKey(Value::valueWithUnsignedLongValue(items[i]->placement.remoteUID));
+            if (paired && (uint32_t)paired->unsignedLongValue() != result[i]) {
+                unpaired++;
+            }
+        }
+    }
+    if (unpaired > 0) {
+        spdlog::get("logger")->warn("-- COPYUID into {} paired {} of {} copies with another message's UID", dest.path(), unpaired, items.size());
+    }
+
+    // A message without a Date header has an id that includes its folder, so it never
+    // matches here; one such copy is identified by the one COPYUID it left unclaimed.
+    if (unmatched.size() == 1 && copied.size() == 1) {
+        result[unmatched[0]] = *copied.begin();
+    }
+    return result;
+}
+
+// Removes the source copies of a COPY-based move. A plain EXPUNGE would also purge every
+// message another client only marked \Deleted (Outlook desktop's "mark for deletion" mode),
+// so with UIDPLUS it expunges exactly these UIDs (RFC 4315 2.1), as Thunderbird does; the
+// plain EXPUNGE is the fallback when UIDPLUS is absent or the server refuses UID EXPUNGE.
+// After a dropped connection the UID EXPUNGE may already have run, so the copies are left
+// flagged \Deleted rather than risking a plain EXPUNGE on the reconnected session.
+static void _expungeMovedCopies(IMAPSession * session, String * path, IndexSet * uids) {
+    ErrorCode err = ErrorCode::ErrorNone;
+    session->storeFlagsByUID(path, uids, IMAPStoreFlagsRequestKindAdd, MessageFlagDeleted, &err);
+    if (err != ErrorCode::ErrorNone) {
+        spdlog::get("logger")->warn("-X Could not flag moved copies \\Deleted in {}, leaving them (error: {})", path->UTF8Characters(), ErrorCodeToTypeMap[err]);
+        return;
+    }
+    if (session->storedCapabilities()->containsIndex(IMAPCapabilityUIDPlus)) {
+        session->expungeUIDs(path, uids, &err);
+        if (err == ErrorCode::ErrorNone) {
+            return;
+        }
+        spdlog::get("logger")->warn("-X UID EXPUNGE failed in {} (error: {})", path->UTF8Characters(), ErrorCodeToTypeMap[err]);
+        if (err != ErrorCode::ErrorExpunge) {
+            return;
+        }
+        err = ErrorCode::ErrorNone;
+    }
+    spdlog::get("logger")->info("-- Expunging all \\Deleted messages in {}", path->UTF8Characters());
+    session->expunge(path, &err);
+    if (err != ErrorCode::ErrorNone) {
+        throw SyncException(err, "moveMessages(copy cleanup)");
+    }
+}
+
+// Moves the items' copies out of `path` into `dest` with UID MOVE, or COPY + \Deleted +
+// EXPUNGE when the server lacks MOVE, and records each copy's new UID on the item. A copy
+// whose new UID cannot be determined is logged and left as it was: its row keeps the
+// optimistic marker and the destination's next scan records it.
+static void _moveMessagesResilient(IMAPSession * session, String * path, Folder & dest, vector<TaskPlacement *> & items) {
     ErrorCode err = ErrorCode::ErrorNone;
     HashMap * uidmap = nullptr;
-    String * destPath = AS_MCSTR(destFolder->path());
+    String * destPath = AS_MCSTR(dest.path());
+    IndexSet * uids = _uidsOf(items);
     bool mustApplyAttributes = false;
-    
-    // First, perform the action - either the MOVE or the COPY, STORE, EXPUNGE
-    // if IMAPCapabilityMove is not present.
+
     if (session->storedCapabilities()->containsIndex(IMAPCapabilityMove)) {
         session->moveMessages(path, uids, destPath, &uidmap, &err);
         if (err != ErrorCode::ErrorNone) {
@@ -85,74 +273,35 @@ void _moveMessagesResilient(IMAPSession * session, String * path, Folder * destF
         if (err != ErrorCode::ErrorNone) {
             throw SyncException(err, "moveMessages(copy)");
         }
-        session->storeFlagsByUID(path, uids, IMAPStoreFlagsRequestKindAdd, MessageFlagDeleted, &err);
-        session->expunge(path, &err); // this will empty their whole trash...
-        if (err != ErrorCode::ErrorNone) {
-            throw SyncException(err, "moveMessages(copy cleanup)");
-        }
+        _expungeMovedCopies(session, path, uids);
         mustApplyAttributes = true;
     }
 
-    // Only returned if UIDPLUS extension is present and the server tells us
-    // which UIDs in the old folder map to which UIDs in the new folder.
-    if (uidmap != nullptr) {
-        for (auto msg : messages) {
-            Value * currentUID = Value::valueWithUnsignedLongValue(msg->remoteUID());
-            Value * newUID = (Value *)uidmap->objectForKey(currentUID);
-            if (!newUID) {
-                throw SyncException("generic", "move did not provide new UID.", false);
-            }
-            msg->setRemoteFolder(destFolder);
-            msg->setRemoteUID(newUID->unsignedIntValue());
+    auto newUIDs = _resolveNewUIDs(session, uidmap, dest, items);
+    for (size_t i = 0; i < items.size(); i++) {
+        if (newUIDs[i] == 0) {
+            spdlog::get("logger")->error("-- Could not find new UID for message {} moved to {}", items[i]->message->id(), dest.path());
+            continue;
         }
-    } else {
-        // UIDPLUS is not supported, we need to manually find the messages. Thankfully moves
-        // should add higher UIDs to the folder so we can grab the last few and get the messages
-        auto status = session->folderStatus(destPath, &err);
-        IMAPMessagesRequestKind kind = MailUtils::messagesRequestKindFor(session->storedCapabilities(), true);
-        
-        if (status != nullptr) {
-            // Calculate a safe lower bound to avoid underflow with unsigned arithmetic.
-            // We search from (uidNext - messages.size() * 2) to find the moved messages,
-            // using a multiplier of 2 to account for potential gaps in UID assignment.
-            uint32_t uidNext = status->uidNext();
-            uint32_t searchRange = (uint32_t)messages.size() * 2;
-            uint32_t min = (uidNext > searchRange) ? (uidNext - searchRange) : 1;
-            IndexSet * set = IndexSet::indexSetWithRange(RangeMake(min, UINT64_MAX));
-            Array * movedMessages = session->fetchMessagesByUID(destPath, kind, set, nullptr, &err);
-            for (auto msg : messages) {
-                bool found = false;
-                for (unsigned int ii = 0; ii < movedMessages->count(); ii ++) {
-                    IMAPMessage * movedMessage = (IMAPMessage*)movedMessages->objectAtIndex(ii);
-                    string movedId = MailUtils::idForMessage(msg->accountId(), destFolder->path(), movedMessage);
-                    if (msg->id() == movedId) {
-                        msg->setRemoteFolder(destFolder);
-                        msg->setRemoteUID(movedMessage->uid());
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    spdlog::get("logger")->error("-- Could not find new UID for message {}", msg->id());
-                }
-            }
-        }
+        items[i]->moved = true;
+        items[i]->movedUID = newUIDs[i];
     }
-    
+
     if (mustApplyAttributes) {
-        for (auto msg : messages) {
-            if (msg->remoteFolderId() == destFolder->id()) {
-                MessageFlag flags = MessageFlagNone;
-                if (msg->isStarred())
-                    flags = (MessageFlag)(flags | MessageFlagFlagged);
-                if (!msg->isUnread())
-                    flags = (MessageFlag)(flags | MessageFlagSeen);
-                if (msg->isDraft())
-                    flags = (MessageFlag)(flags | MessageFlagDraft);
-        
-                if (flags != MessageFlagNone) {
-                    session->storeFlagsByUID(destPath, IndexSet::indexSetWithIndex(msg->remoteUID()), IMAPStoreFlagsRequestKindSet, flags, &err);
-                }
+        for (auto item : items) {
+            if (!item->moved) {
+                continue;
+            }
+            auto & p = item->placement;
+            MessageFlag flags = MessageFlagNone;
+            if (p.starred)
+                flags = (MessageFlag)(flags | MessageFlagFlagged);
+            if (!p.unread)
+                flags = (MessageFlag)(flags | MessageFlagSeen);
+            if (p.draft)
+                flags = (MessageFlag)(flags | MessageFlagDraft);
+            if (flags != MessageFlagNone) {
+                session->storeFlagsByUID(destPath, IndexSet::indexSetWithIndex(item->movedUID), IMAPStoreFlagsRequestKindSet, flags, &err);
             }
         }
     }
@@ -160,15 +309,17 @@ void _moveMessagesResilient(IMAPSession * session, String * path, Folder * destF
 
 // A helper function to permanently remove messages by UID from a given folder path. When a trash folder
 // and CapabilityMove are present, it moves there and expunges. Otherwises it expunges in place.
+// Returns whether the messages have left `path`.
 
-void _removeMessagesResilient(IMAPSession * session, MailStore * store, string accountId, String * path, IndexSet * uids) {
+bool _removeMessagesResilient(IMAPSession * session, MailStore * store, string accountId, String * path, IndexSet * uids) {
     ErrorCode err = ErrorCode::ErrorNone;
+    bool movedToTrash = false;
 
     // First, add the "DELETED" flag to the given messages
     session->storeFlagsByUID(path, uids, IMAPStoreFlagsRequestKindAdd, MessageFlagDeleted, &err);
     if (err != ErrorNone) {
         spdlog::get("logger")->info("X- removeMessages could not add deleted flag (error: {})", ErrorCodeToTypeMap[err]);
-        return;
+        return false;
     }
     
     // If possible, move the messages to the identified trash folder.
@@ -187,6 +338,7 @@ void _removeMessagesResilient(IMAPSession * session, MailStore * store, string a
         } else {
             // If we were successful moving to the trash, we will now expunge from here, and the UIDs
             // we had before are no longer valid so we'll need to expunge the entire folder.
+            movedToTrash = true;
             uids->removeAllIndexes();
             path = trashPath;
             
@@ -225,17 +377,43 @@ void _removeMessagesResilient(IMAPSession * session, MailStore * store, string a
     if (err != ErrorNone) {
         spdlog::get("logger")->info("X- removeMessages Expunge failed (error: {})", ErrorCodeToTypeMap[err]);
     }
+    return movedToTrash || err == ErrorNone;
+}
+
+// Deletes the message's server copies, grouped by folder. Used for drafts, whose
+// copies are never moved anywhere.
+static void _removeMessageCopiesResilient(IMAPSession * session, MailStore * store, string accountId, Message & msg) {
+    map<string, IndexSet *> uidsByPath;
+    for (auto & p : store->placementsForMessage(msg.id())) {
+        if (p.remoteUID == 0) {
+            continue;
+        }
+        auto folder = store->folderById(accountId, p.folderId);
+        if (folder == nullptr) {
+            continue;
+        }
+        if (!uidsByPath.count(folder->path())) {
+            uidsByPath[folder->path()] = IndexSet::indexSet();
+        }
+        uidsByPath[folder->path()]->addIndex(p.remoteUID);
+    }
+    for (auto & pair : uidsByPath) {
+        spdlog::get("logger")->info("-- Deleting {} copies of {} from {}", pair.second->count(), msg.id(), pair.first);
+        _removeMessagesResilient(session, store, accountId, AS_MCSTR(pair.first), pair.second);
+    }
 }
 
 
-// Small functions that we pass to the generic ChangeMessages runner
+// Small functions that we pass to the generic ChangeMessages runner.
 
-void _applyUnread(Message * msg, json & data) {
-    msg->setUnread(data["unread"].get<bool>());
+void _applyUnread(MailStore * store, Message * msg, const vector<Placement> & placements, json & data) {
+    store->setPlacementUnread(*msg, data["unread"].get<bool>());
 }
 
-void _applyUnreadInIMAPFolder(IMAPSession * session, String * path, IndexSet * uids, vector<shared_ptr<Message>> messages, json & data) {
+void _applyUnreadInIMAPFolder(IMAPSession * session, MailStore * store, string accountId, Folder & source, vector<TaskPlacement *> & items, json & data) {
     ErrorCode err = ErrorCode::ErrorNone;
+    String * path = AS_MCSTR(source.path());
+    IndexSet * uids = _uidsOf(items);
     if (data["unread"].get<bool>() == false) {
         session->storeFlagsByUID(path, uids, IMAPStoreFlagsRequestKindAdd, MessageFlagSeen, &err);
     } else {
@@ -246,12 +424,14 @@ void _applyUnreadInIMAPFolder(IMAPSession * session, String * path, IndexSet * u
     }
 }
 
-void _applyStarred(Message * msg, json & data) {
-    msg->setStarred(data["starred"].get<bool>());
+void _applyStarred(MailStore * store, Message * msg, const vector<Placement> & placements, json & data) {
+    store->setPlacementStarred(*msg, data["starred"].get<bool>());
 }
 
-void _applyStarredInIMAPFolder(IMAPSession * session, String * path, IndexSet * uids, vector<shared_ptr<Message>> messages, json & data) {
+void _applyStarredInIMAPFolder(IMAPSession * session, MailStore * store, string accountId, Folder & source, vector<TaskPlacement *> & items, json & data) {
     ErrorCode err = ErrorCode::ErrorNone;
+    String * path = AS_MCSTR(source.path());
+    IndexSet * uids = _uidsOf(items);
     if (data["starred"].get<bool>() == true) {
         session->storeFlagsByUID(path, uids, IMAPStoreFlagsRequestKindAdd, MessageFlagFlagged, &err);
     } else {
@@ -262,15 +442,190 @@ void _applyStarredInIMAPFolder(IMAPSession * session, String * path, IndexSet * 
     }
 }
 
-void _applyFolder(Message * msg, json & data) {
-    Folder folder{data["folder"]};
-    msg->setClientFolder(&folder);
+/*
+ Undo of a ChangeFolderTask. The undo task carries `restorePlacements` ({ messageId:
+ [{ folderId, bits }, ...] }, the `undoPlacements` the original recorded: the folder each
+ copy it moved was shown in and that copy's PLACEMENT_FLAG_* bits) and `sourceFolderIds` =
+ [the original destination]. As many of the message's copies in that destination as there
+ are entries go back, one to each recorded folder. Copies of a message share their bytes
+ but not their flags - a self-sent message is typically unread in Inbox and read in Sent -
+ so each entry first takes a copy whose bits still equal the recorded ones, and the rest
+ are paired in order. Within both rounds the copies the original moved are preferred:
+ those still in flight to the destination, then the highest UIDs there, since a moved copy
+ lands above every UID the folder already held (RFC 3501 2.3.1.1). A copy this undo's local
+ phase already marked for a recorded folder keeps that course, which is how the remote
+ phase finds the local phase's choice.
+ */
+static vector<PlacementMove> _restoreMovesForMessage(Message * msg, const vector<Placement> & placements, json & data) {
+    vector<PlacementMove> moves;
+    auto & restore = data["restorePlacements"];
+    if (!restore.count(msg->id()) || !restore[msg->id()].is_array() || !data.count("sourceFolderIds") || !data["sourceFolderIds"].is_array() || data["sourceFolderIds"].empty()) {
+        return moves;
+    }
+    string from = data["sourceFolderIds"][0].get<string>();
+    vector<pair<string, int>> targets;
+    for (auto & entry : restore[msg->id()]) {
+        targets.push_back({entry["folderId"].get<string>(), entry["bits"].get<int>()});
+    }
+
+    vector<Placement> candidates;
+    for (auto & p : placements) {
+        if (p.remoteUID == 0) {
+            continue;
+        }
+        auto target = targets.end();
+        if (!p.pendingFolderId.empty()) {
+            target = std::find(targets.begin(), targets.end(), make_pair(p.pendingFolderId, p.flagBits()));
+            if (target == targets.end()) {
+                target = std::find_if(targets.begin(), targets.end(), [&](const pair<string, int> & t) { return t.first == p.pendingFolderId; });
+            }
+        }
+        if (target != targets.end()) {
+            moves.push_back({p, p.pendingFolderId});
+            targets.erase(target);
+        } else if (p.reportedFolderId() == from) {
+            candidates.push_back(p);
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [&](const Placement & a, const Placement & b) {
+        bool aInFlight = a.folderId != from;
+        bool bInFlight = b.folderId != from;
+        if (aInFlight != bInFlight) {
+            return aInFlight;
+        }
+        return !aInFlight && a.remoteUID > b.remoteUID;
+    });
+
+    vector<bool> targetPaired(targets.size(), false);
+    vector<bool> candidateUsed(candidates.size(), false);
+    for (size_t t = 0; t < targets.size(); t++) {
+        for (size_t c = 0; c < candidates.size(); c++) {
+            if (!candidateUsed[c] && candidates[c].flagBits() == targets[t].second) {
+                moves.push_back({candidates[c], targets[t].first});
+                targetPaired[t] = candidateUsed[c] = true;
+                break;
+            }
+        }
+    }
+    size_t c = 0;
+    for (size_t t = 0; t < targets.size(); t++) {
+        while (c < candidates.size() && candidateUsed[c]) {
+            c++;
+        }
+        if (targetPaired[t] || c == candidates.size()) {
+            continue;
+        }
+        moves.push_back({candidates[c], targets[t].first});
+        candidateUsed[c] = true;
+    }
+    return moves;
 }
 
-void _applyFolderMoveInIMAPFolder(IMAPSession * session, String * path, IndexSet * uids, vector<shared_ptr<Message>> messages, json & data) {
-    Folder destFolder{data["folder"]};
-    
-    _moveMessagesResilient(session, path, &destFolder, uids, messages);
+/*
+ Which copies a ChangeFolderTask moves, and where. Both phases derive this from the task
+ data and the message's current rows, so the remote phase finds the same copies after the
+ local phase (which only marks them) and after an earlier task has moved them on. A copy
+ at UID 0 is never selected: no scan can report where it went, so a marker on it would
+ show it in the destination forever.
+
+ A move to Trash or Spam takes every copy; any other move takes the copies in
+ `sourceFolderIds` when the client named the folder it was looking at, else every copy
+ outside Sent and Drafts. A copy is matched by the folder it is in or the one it is
+ optimistically shown in, a copy already marked for this destination is always included
+ so a re-run finishes it, and a copy already in the destination is only touched to pull
+ it back from a pending move elsewhere. A copy is moved even when the destination already
+ holds one: two copies in one folder are a state the placement model represents.
+ */
+static vector<PlacementMove> _movesForMessage(MailStore * store, Message * msg, const vector<Placement> & placements, json & data) {
+    if (data.count("restorePlacements") && data["restorePlacements"].is_object()) {
+        return _restoreMovesForMessage(msg, placements, data);
+    }
+
+    vector<PlacementMove> moves;
+    string dest = data["folder"]["id"].get<string>();
+    string destRole = data["folder"].count("role") && data["folder"]["role"].is_string() ? data["folder"]["role"].get<string>() : "";
+    bool everyCopy = destRole == "trash" || destRole == "spam";
+    set<string> sources;
+    if (data.count("sourceFolderIds") && data["sourceFolderIds"].is_array()) {
+        for (auto & id : data["sourceFolderIds"]) {
+            sources.insert(id.get<string>());
+        }
+    }
+
+    auto matches = [&](const string & folderId) {
+        if (everyCopy) {
+            return true;
+        }
+        if (!sources.empty()) {
+            return sources.count(folderId) > 0;
+        }
+        string role = msg->folderRole(store, folderId);
+        return role != "sent" && role != "drafts";
+    };
+
+    for (auto & p : placements) {
+        if (p.remoteUID == 0) {
+            continue;
+        }
+        bool pendingElsewhere = !p.pendingFolderId.empty() && p.pendingFolderId != dest;
+        bool selected;
+        if (p.pendingFolderId == dest) {
+            selected = true;
+        } else if (p.folderId == dest) {
+            selected = pendingElsewhere && matches(p.pendingFolderId);
+        } else {
+            selected = matches(p.folderId) || (pendingElsewhere && matches(p.pendingFolderId));
+        }
+        if (selected) {
+            moves.push_back({p, dest});
+        }
+    }
+    return moves;
+}
+
+// Marks the selected copies so the client sees them in the destination immediately, and
+// records as `undoPlacements` the folder each one was shown in and its flag bits, which is
+// where and how its undo sends a copy back (_restoreMovesForMessage).
+void _applyFolder(MailStore * store, Message * msg, const vector<Placement> & placements, json & data) {
+    json shownIn = json::array();
+    for (auto & move : _movesForMessage(store, msg, placements, data)) {
+        if (move.placement.reportedFolderId() != move.destFolderId) {
+            shownIn.push_back({{"folderId", move.placement.reportedFolderId()}, {"bits", move.placement.flagBits()}});
+        }
+        store->beginPlacementMove(*msg, move.placement.folderId, move.placement.remoteUID, move.destFolderId);
+    }
+    if (!shownIn.empty()) {
+        data["undoPlacements"][msg->id()] = shownIn;
+    }
+}
+
+static shared_ptr<Folder> _moveDestination(MailStore * store, string accountId, string folderId, json & data) {
+    auto folder = store->folderById(accountId, folderId);
+    if (folder == nullptr && data["folder"].is_object() && data["folder"]["id"].get<string>() == folderId) {
+        folder = make_shared<Folder>(data["folder"]);
+    }
+    if (folder == nullptr) {
+        throw SyncException("no-matching-folder", "The destination folder no longer exists.", false);
+    }
+    return folder;
+}
+
+// Moves the items' copies out of `source`, one MOVE per destination. A copy already in its
+// destination (an undo settling a copy it found at home) is only confirmed in place.
+void _applyFolderMoveInIMAPFolder(IMAPSession * session, MailStore * store, string accountId, Folder & source, vector<TaskPlacement *> & items, json & data) {
+    map<string, vector<TaskPlacement *>> byDest;
+    for (auto item : items) {
+        if (item->placement.folderId == item->destFolderId) {
+            item->moved = true;
+            item->movedUID = item->placement.remoteUID;
+        } else {
+            byDest[item->destFolderId].push_back(item);
+        }
+    }
+    for (auto & pair : byDest) {
+        auto dest = _moveDestination(store, accountId, pair.first, data);
+        _moveMessagesResilient(session, AS_MCSTR(source.path()), *dest, pair.second);
+    }
 }
 
 string _xgmKeyForLabel(json & label) {
@@ -285,39 +640,37 @@ string _xgmKeyForLabel(json & label) {
     return path;
 }
 
-void _applyLabels(Message * msg, json & data) {
+void _applyLabels(MailStore * store, Message * msg, const vector<Placement> & placements, json & data) {
     json & toAdd = data["labelsToAdd"];
     json & toRemove = data["labelsToRemove"];
-    json & labels = msg->remoteXGMLabels();
+    vector<string> labels;
+    for (auto & existing : msg->labels()) {
+        labels.push_back(existing.get<string>());
+    }
     
     for (auto & item : toAdd) {
         string xgmValue = _xgmKeyForLabel(item);
-        bool found = false;
-        for (auto & existing : labels) {
-            if (existing.get<string>() == xgmValue) {
-                found = true;
-                break;
-            }
-        }
-        if (found == false) {
+        if (std::find(labels.begin(), labels.end(), xgmValue) == labels.end()) {
             labels.push_back(xgmValue);
         }
     }
     for (auto & item : toRemove) {
         string xgmValue = _xgmKeyForLabel(item);
-        for (int i = (int)labels.size() - 1; i >= 0; i --) {
-            if (labels.at(i).get<string>() == xgmValue) {
-                labels.erase(i);
-            }
-        }
+        labels.erase(std::remove(labels.begin(), labels.end(), xgmValue), labels.end());
     }
-    msg->setRemoteXGMLabels(labels);
+    // MessageAttributesForMessage sorts the labels it reads from the server and
+    // MessageAttributesMatch compares the arrays positionally, so an unsorted local
+    // set would register as a change on the next scan and cost a no-op update + delta.
+    sort(labels.begin(), labels.end());
+    store->setPlacementLabels(*msg, labels);
 }
 
-void _applyLabelChangeInIMAPFolder(IMAPSession * session, String * path, IndexSet * uids, vector<shared_ptr<Message>> messages, json & data) {
+void _applyLabelChangeInIMAPFolder(IMAPSession * session, MailStore * store, string accountId, Folder & source, vector<TaskPlacement *> & items, json & data) {
     AutoreleasePool pool;
 
     ErrorCode err = ErrorCode::ErrorNone;
+    String * path = AS_MCSTR(source.path());
+    IndexSet * uids = _uidsOf(items);
     Array * toAdd = new mailcore::Array{};
     toAdd->autorelease();
     for (auto & item : data["labelsToAdd"]) {
@@ -344,6 +697,29 @@ void _applyLabelChangeInIMAPFolder(IMAPSession * session, String * path, IndexSe
     }
 }
 
+// A task whose JSON has (say) a null where we expect a string throws json::type_error,
+// which isn't a SyncException and used to reach the worker's `catch (...) { abort(); }`,
+// leaving the row at status=remote to kill the next launch too. Fail the task instead
+// so it drains — the client reports this through Task.onError().
+static json errorJSONForUnexpectedException(string what) {
+    // Goes into the task's data JSON, which MailStore dumps to SQLite, and dump()
+    // throws on invalid UTF-8 — so scrub to printable ASCII.
+    string safe;
+    safe.reserve(what.size());
+    for (char c : what) {
+        safe += (c >= 0x20 && c <= 0x7E) ? c : '?';
+    }
+    if (safe.size() > 1024) {
+        safe.resize(1024);
+    }
+    return {
+        {"what", safe},
+        {"key", "unhandled-exception"},
+        {"debuginfo", safe},
+        {"retryable", false},
+        {"offline", false},
+    };
+}
 
 TaskProcessor::TaskProcessor(shared_ptr<Account> account, MailStore * store, IMAPSession * session) :
     account(account),
@@ -422,6 +798,7 @@ void TaskProcessor::performLocal(Task * task) {
             performLocalChangeOnMessages(task, _applyStarred);
 
         } else if (cname == "ChangeFolderTask") {
+            task->data()["undoPlacements"] = json::object();
             performLocalChangeOnMessages(task, _applyFolder);
             
         } else if (cname == "ChangeLabelsTask") {
@@ -496,8 +873,29 @@ void TaskProcessor::performLocal(Task * task) {
         logger->flush();
         task->setError(ex.toJSON());
         task->setStatus("complete");
+
+    } catch (SQLite::Exception & ex) {
+        // Database errors are usually transient (another mailsync process holding a
+        // lock, a busy disk) and say nothing about whether this task is runnable, so
+        // keep the existing behavior: leave the task as-is and let it escape, rather
+        // than discarding work the user asked for on a problem that will clear.
+        logger->error("[{}] -- Database error, not marking the task complete: {}", task->id(), ex.what());
+        logger->flush();
+        throw;
+
+    } catch (std::exception & ex) {
+        logger->error("[{}] -- Failed with an unexpected exception ({}). Changing status to `complete`", task->id(), ex.what());
+        logger->flush();
+        task->setError(errorJSONForUnexpectedException(ex.what()));
+        task->setStatus("complete");
+
+    } catch (...) {
+        logger->error("[{}] -- Failed with an unknown exception. Changing status to `complete`", task->id());
+        logger->flush();
+        task->setError(errorJSONForUnexpectedException("Unknown exception"));
+        task->setStatus("complete");
     }
-    
+
     store->save(task);
 }
 
@@ -606,6 +1004,25 @@ void TaskProcessor::performRemote(Task * task) {
         logger->flush();
         task->setError(ex.toJSON());
         task->setStatus("complete");
+
+    } catch (SQLite::Exception & ex) {
+        // See the note in performLocal: a database error is not the task's fault, so
+        // let it escape and leave the task queued for the next pass / next launch.
+        logger->error("[{}] -- Database error, not marking the task complete: {}", task->id(), ex.what());
+        logger->flush();
+        throw;
+
+    } catch (std::exception & ex) {
+        logger->error("[{}] -- Failed with an unexpected exception ({}). Changing status to `complete`", task->id(), ex.what());
+        logger->flush();
+        task->setError(errorJSONForUnexpectedException(ex.what()));
+        task->setStatus("complete");
+
+    } catch (...) {
+        logger->error("[{}] -- Failed with an unknown exception. Changing status to `complete`", task->id());
+        logger->flush();
+        task->setError(errorJSONForUnexpectedException("Unknown exception"));
+        task->setStatus("complete");
     }
     store->save(task);
 }
@@ -622,35 +1039,25 @@ void TaskProcessor::cancel(string taskId) {
 
 #pragma mark Privates
 
+/*
+ Builds the engine's Message for draft JSON the client sent. The client serializes only
+ the fields it knows about, so the local copy of the draft (when there is one) supplies
+ the rest: engine bookkeeping, metadata and the "folders" snapshot. A "folders" echoed
+ by the client may be stale and is discarded; a brand-new draft gets its Drafts placement
+ from performLocalSaveDraft.
+ */
 Message TaskProcessor::inflateClientDraftJSON(json & draftJSON, shared_ptr<Message> existing = nullptr) {
-    // set other JSON attributes the client may not have populated, but we require to be non-null
-    
-    // Note BG 2019 - I don't know why this is so defensive. I guess these objects JSON is created client-side
-    // and we don't want the C++ to need to trust that the JS and the C++ are exactly aligned?
-    
-    // Followup: This is because the client only serializes the fields it's aware of, so remoteUID, etc.
-    // ARE actually missing.
-    
+    draftJSON.erase("folders");
+
     json base;
     if (existing) {
         base = existing->_data;
     } else {
-        Query q = Query().equal("accountId", account->id()).equal("role", "drafts");
-        auto folder = store->find<Folder>(q);
-        if (folder.get() == nullptr) {
-            q = Query().equal("accountId", account->id()).equal("role", "all");
-            folder = store->find<Folder>(q);
-        }
-        if (folder == nullptr) {
-            throw SyncException("no-drafts-folder", "Mailspring can't find your Drafts folder. To create and send mail, visit Preferences > Folders and choose a Drafts folder.", false);
-        }
         base = {
-            {"remoteUID", 0},
             {"draft", true},
             {"unread", false},
             {"starred", false},
-            {"folder", folder->toJSON()},
-            {"remoteFolder", folder->toJSON()},
+            {"folders", json::object()},
             {"date", time(0)},
             {"_sa", 0},
             {"_suc", 0},
@@ -667,10 +1074,7 @@ Message TaskProcessor::inflateClientDraftJSON(json & draftJSON, shared_ptr<Messa
         };
     }
 
-    // Take the base values (either our local copy of the draft with our metadata, or a new stub) and smash in
-    // the values provided by the client. This allows us to retain the actual remoteUID, remoteFolder, etc. if
-    // the draft is synced remotely.
-    
+    // Keys the client sent win; the base fills in the rest.
     draftJSON.insert(base.begin(), base.end());
 
     // Always update the timestamp
@@ -683,6 +1087,17 @@ Message TaskProcessor::inflateClientDraftJSON(json & draftJSON, shared_ptr<Messa
     }
 
     return msg;
+}
+
+shared_ptr<Folder> TaskProcessor::draftsFolder() {
+    auto folder = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "drafts"));
+    if (folder == nullptr) {
+        folder = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "all"));
+    }
+    if (folder == nullptr) {
+        throw SyncException("no-drafts-folder", "Mailspring can't find your Drafts folder. To create and send mail, visit Preferences > Folders and choose a Drafts folder.", false);
+    }
+    return folder;
 }
 
 ChangeMailModels TaskProcessor::inflateMessages(json & data) {
@@ -706,7 +1121,7 @@ ChangeMailModels TaskProcessor::inflateMessages(json & data) {
     return models;
 }
 
-void TaskProcessor::performLocalChangeOnMessages(Task * task, void (*modifyLocalMessage)(Message *, json &)) {
+void TaskProcessor::performLocalChangeOnMessages(Task * task, LocalChangeFn modifyLocalMessage) {
     MailStoreTransaction transaction{store, "performLocalChangeOnMessages"};
     
     json & data = task->data();
@@ -720,7 +1135,8 @@ void TaskProcessor::performLocalChangeOnMessages(Task * task, void (*modifyLocal
         }
         
         // perform local changes
-        modifyLocalMessage(msg.get(), data);
+        auto placements = store->placementsForMessage(msg->id());
+        modifyLocalMessage(store, msg.get(), placements, data);
 
         // prevent remote changes to this message for 24 hours
         // so the changes aren't reverted by sync before we can syncback.
@@ -740,7 +1156,6 @@ void TaskProcessor::performLocalChangeOnMessages(Task * task, void (*modifyLocal
             threadIds.push_back(member.get<string>());
         }
         auto chunks = MailUtils::chunksOfVector(threadIds, 500);
-        auto allLabels = store->allLabelsCache(task->accountId());
 
         for (auto chunk : chunks) {
             auto threads = store->findAllMap<Thread>(Query().equal("id", chunk), "id");
@@ -750,7 +1165,7 @@ void TaskProcessor::performLocalChangeOnMessages(Task * task, void (*modifyLocal
             }
             for (auto msg : models.messages) {
                 if (threads.count(msg->threadId())) {
-                    threads[msg->threadId()]->applyMessageAttributeChanges(MessageEmptySnapshot, msg.get(), allLabels);
+                    threads[msg->threadId()]->applyMessageAttributeChanges(MessageEmptySnapshot, msg.get(), store);
                 }
             }
             for (auto pair : threads) {
@@ -763,73 +1178,152 @@ void TaskProcessor::performLocalChangeOnMessages(Task * task, void (*modifyLocal
     transaction.commit();
 }
 
-void TaskProcessor::performRemoteChangeOnMessages(Task * task, bool updatesFolder, void (*applyInFolder)(IMAPSession * session, String * path, IndexSet * uids, vector<shared_ptr<Message>> messages, json & data)) {
-    // Perform the remote action on the impacted messages
-    json & data = task->data();
-    
-    // Grab the messages, group into folders, and perform the remote changes.
-    // Note that we reload the messages to update them locally because
-    // this code does I/O and is not inside a transaction! Other task
-    // performLocal calls could be happening at the same time.
-    vector<shared_ptr<Message>> messages = inflateMessages(data).messages;
-    map<string, shared_ptr<IndexSet>> uidsByFolder{};
-    map<string, vector<shared_ptr<Message>>> msgsByFolder{};
-    map<string, shared_ptr<Message>> messagesById{};
+/*
+ Runs the server side of a message task: every server copy the task addresses is grouped by
+ the folder holding it and `applyInFolder` runs once per folder. The network I/O happens
+ outside any transaction, so the messages are reloaded afterwards and the outcome applied
+ to their rows then, together with releasing the syncedAt lock. The confirm save usually
+ changes nothing the client can see (the optimistic marker already reported the
+ destination), so its deltas are dropped unless the client-visible state changed.
 
+ A failing folder ends the server work, and the error is rethrown only after the outcome is
+ applied: copies already moved are committed, copies that were not go back to the folder the
+ server has them in, and the lock is released either way, so later scans and tasks see the
+ message normally. Flags a failed flag task wrote locally are left for the folders' next
+ full scan to correct (_rescanFoldersForFlags); the task's pre-change values per copy are
+ not kept.
+ */
+void TaskProcessor::performRemoteChangeOnMessages(Task * task, bool isMove, RemoteChangeFn applyInFolder) {
+    json & data = task->data();
+    vector<shared_ptr<Message>> messages = inflateMessages(data).messages;
+
+    deque<TaskPlacement> items;
     for (auto msg : messages) {
-        string path = msg->remoteFolder()["path"].get<string>();
-        uint32_t uid = msg->remoteUID();
-        if (!uidsByFolder.count(path)) {
-            uidsByFolder[path] = make_shared<IndexSet>();
-            msgsByFolder[path] = {};
+        auto placements = store->placementsForMessage(msg->id());
+        if (isMove) {
+            for (auto & move : _movesForMessage(store, msg.get(), placements, data)) {
+                items.push_back(TaskPlacement{msg, move.placement, move.destFolderId});
+            }
+        } else {
+            for (auto & p : placements) {
+                if (p.remoteUID > 0) {
+                    items.push_back(TaskPlacement{msg, p, ""});
+                }
+            }
         }
-        uidsByFolder[path]->addIndex(uid);
-        msgsByFolder[path].push_back(msg);
-        messagesById[msg->id()] = msg;
     }
-    
-    for (auto pair : msgsByFolder) {
-        auto & msgs = pair.second;
-        IndexSet * uids = uidsByFolder[pair.first].get();
-        
-        // perform the action. NOTE! This function is allowed to mutate the messages,
-        // for example to set their remoteUID after a move.
-        applyInFolder(session, AS_MCSTR(pair.first), uids, msgs, data);
+
+    map<string, vector<TaskPlacement *>> itemsByFolder;
+    map<string, vector<TaskPlacement *>> itemsByMessage;
+    for (auto & item : items) {
+        itemsByFolder[item.placement.folderId].push_back(&item);
+        itemsByMessage[item.message->id()].push_back(&item);
     }
-    
-    // Reload the messages inside a transaction, save any changes made to "remote" attributes
-    // by applyInFolder and decrement locks.
+    std::exception_ptr failure = nullptr;
+    for (auto & pair : itemsByFolder) {
+        auto folder = store->folderById(account->id(), pair.first);
+        if (folder == nullptr) {
+            logger->warn("-- {} copies are in a folder ({}) that no longer exists, skipping", pair.second.size(), pair.first);
+            continue;
+        }
+        try {
+            applyInFolder(session, store, account->id(), *folder, pair.second, data);
+        } catch (SQLite::Exception &) {
+            throw; // leaves the task queued (see performRemote), so nothing is released twice
+        } catch (...) {
+            logger->error("-X Changing copies in {} failed; releasing the task's messages", folder->path());
+            failure = std::current_exception();
+            break;
+        }
+    }
+
     {
         MailStoreTransaction transaction{store, "performRemoteChangeOnMessages"};
+        bool clientVisibleChange = false;
         vector<shared_ptr<Message>> safeMessages = inflateMessages(data).messages;
         
+        vector<string> displacedIds;
         for (auto safe : safeMessages) {
-            if (!messagesById.count(safe->id())) {
-                logger->info("-- Could not find msg {} to apply remote changes", safe->id());
-                continue;
+            json before = _clientVisibleState(*safe);
+            auto rows = store->placementsForMessage(safe->id());
+            for (auto item : itemsByMessage[safe->id()]) {
+                if (failure && !item->moved && !item->destFolderId.empty()) {
+                    store->abandonPlacementMove(*safe, item->placement.folderId, item->placement.remoteUID, item->destFolderId);
+                    continue;
+                }
+                string displaced = confirmPlacementChange(*safe, *item, rows);
+                if (!displaced.empty()) {
+                    displacedIds.push_back(displaced);
+                }
             }
-            auto unsafe = messagesById[safe->id()];
+            if (safe->placementsChanged()) {
+                store->refreshMessageFromPlacements(*safe);
+            }
+            if (_clientVisibleState(*safe) != before) {
+                clientVisibleChange = true;
+            }
 
-            // NOTE: We only want to apply the attributes the `applyInFolder` method modifies
-            // to avoid overwriting other changes that may have happened. For example, running
-            // performRemote on a ChangeUnreadTask shouldn't set setRemoteFolder.
-            if (updatesFolder) {
-                safe->setRemoteUID(unsafe->remoteUID());
-                safe->setRemoteFolder(unsafe->remoteFolder());
-            }
-            int suc = safe->syncUnsavedChanges() - 1;
+            // performRemote re-inflates the task's threads, so a message that joined one after
+            // performLocal is released here without having been locked. Below zero, the counter
+            // would never return to 0 and the message's next task would leave syncedAt 24h ahead.
+            int suc = std::max(0, safe->syncUnsavedChanges() - 1);
             safe->setSyncUnsavedChanges(suc);
             if (suc == 0) {
                 safe->setSyncedAt(time(0));
             }
             store->save(safe.get());
         }
-        // We know we do not need to `emit` this change, because it's all internal fields and
-        // remote values, not things reflected in the client. This is good for perf because
-        // the client does silly things like refresh MessageItems when new versions arrive.
-        store->unsafeEraseTransactionDeltas();
+        // A message that lost a stale (folder, UID) row to a moved copy has a snapshot
+        // listing a copy it no longer has. Without another row it is an orphan, swept at
+        // the end of the pass like any other vanished copy.
+        for (auto & id : displacedIds) {
+            logger->warn("-- Message {} lost a placement to a moved copy at the same UID", id);
+            clientVisibleChange = true;
+        }
+        MailProcessor{account, store}.refreshMessagesInOpenTransaction(displacedIds, UnplacedMessages::KeepAsOrphan);
+        if (!clientVisibleChange) {
+            store->unsafeEraseTransactionDeltas();
+        }
         transaction.commit();
     }
+
+    if (failure) {
+        if (!isMove) {
+            _rescanFoldersForFlags(store, account->id(), itemsByFolder);
+        }
+        std::rethrow_exception(failure);
+    }
+}
+
+// Applies one moved copy's new location to the reloaded message. A row that no longer
+// matches its captured (folder, UID) - reset to UID 0 by a UIDVALIDITY change while the
+// task ran - is left alone with its marker; the folder's next scan records where the copy
+// is. A marker a later task's local phase put on the row (an undo issued before this move
+// reached the server) is carried over to the new row, so the client keeps seeing the copy
+// where the later task is sending it. Returns the id of another message displaced from
+// the UID the copy claimed (MailStore::commitPlacementMove), or "".
+string TaskProcessor::confirmPlacementChange(Message & msg, TaskPlacement & item, const vector<Placement> & rows) {
+    if (!item.moved) {
+        return "";
+    }
+    auto & p = item.placement;
+    const Placement * current = nullptr;
+    for (auto & r : rows) {
+        if (r.folderId == p.folderId && r.remoteUID == p.remoteUID) {
+            current = &r;
+            break;
+        }
+    }
+    if (current == nullptr) {
+        logger->warn("-- Message {} no longer has a placement at ({}, {}); leaving its move to be re-derived", msg.id(), p.folderId, p.remoteUID);
+        return "";
+    }
+    string laterPending = current->pendingFolderId;
+    string displaced = store->commitPlacementMove(msg, p.folderId, p.remoteUID, item.destFolderId, item.movedUID);
+    if (!laterPending.empty() && laterPending != item.destFolderId) {
+        store->beginPlacementMove(msg, item.destFolderId, item.movedUID, laterPending);
+    }
+    return displaced;
 }
 
 void TaskProcessor::performLocalSaveDraft(Task * task) {
@@ -854,8 +1348,10 @@ void TaskProcessor::performLocalSaveDraft(Task * task) {
             int existingVersion = existing->version();
             existing->_data = draft._data;
             existing->_data["v"] = existingVersion + 1;
+            ensureDraftPlacement(*existing);
             store->save(existing.get());
         } else {
+            ensureDraftPlacement(draft);
             store->save(&draft);
         }
 
@@ -869,34 +1365,65 @@ void TaskProcessor::performLocalSaveDraft(Task * task) {
     }
 }
 
+// A draft with no copy anywhere would be swept as an orphan at the end of the next sync
+// pass. A brand-new draft, or one whose server copy vanished while the user kept editing
+// it, is given a Drafts-folder placement at UID 0 (not on the server).
+void TaskProcessor::ensureDraftPlacement(Message & draft) {
+    if (!store->placementsForMessage(draft.id()).empty()) {
+        return;
+    }
+    auto folder = draftsFolder();
+    MessageAttributes attrs{0, draft.isUnread(), draft.isStarred(), true, {}};
+    store->upsertPlacement(draft, *folder, 0, attrs);
+}
+
+/*
+ Destroys drafts locally right away and leaves an invisible placeholder in their place
+ until the deletion reaches the server. The placeholder takes over each draft's server
+ placement, so the Drafts scan keeps recognising the UID instead of re-inserting the
+ draft, and reports it under Trash so the thread leaves the Drafts view. The draft's id
+ is freed immediately because the user can switch a draft between accounts and re-create
+ one with the same accountId + headerMessageId.
+ */
 void TaskProcessor::performLocalDestroyDraft(Task * task) {
     vector<string> messageIds = task->data()["messageIds"];
 
     logger->info("-- Hiding / detatching drafts while they're deleted...");
-    
-    // Find the trash folder
-    auto trash = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "trash"));
-    if (trash == nullptr) {
-        throw SyncException("no-trash-folder", "Mailspring doesn't know which folder to use for trash. Visit Preferences > Folders to assign a trash folder.", false);
-    }
 
+    auto trash = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "trash"));
     auto stubIds = json::array();
     
-    // we need to free up the draft ID immediately because the user can
-    // switch a draft between accounts, and we may need to re-create a
-    // new draft with the same acctId + hMsgId combination.
-    
-    // Destroy drafts locally and create stubs that prevent the sync
-    // worker from replacing them while we delete them via IMAP.
     {
         MailStoreTransaction transaction{store, "performLocalDestroyDraft"};
 
         auto drafts = store->findLargeSet<Message>("id", messageIds);
         for (auto & draft : drafts) {
+            auto placements = store->placementsForMessage(draft->id());
             store->remove(draft.get());
             
             auto stub = Message::messageWithDeletionPlaceholderFor(draft);
-            stub->setClientFolder(trash.get());
+            for (auto & p : placements) {
+                if (p.remoteUID == 0) {
+                    continue;
+                }
+                auto folder = store->folderById(account->id(), p.folderId);
+                if (folder == nullptr) {
+                    continue;
+                }
+                MessageAttributes attrs{p.remoteUID, p.unread, p.starred, p.draft, _labelsOf(p)};
+                store->upsertPlacement(*stub, *folder, p.remoteUID, attrs);
+                if (trash != nullptr) {
+                    store->beginPlacementMove(*stub, p.folderId, p.remoteUID, trash->id());
+                }
+            }
+            // Rebuilt before the flags below so the save keeps them, and unconditionally so a
+            // stub for a draft that was never on the server is recorded as an orphan.
+            store->refreshMessageFromPlacements(*stub);
+            // The placement keeps the draft's flags so the Drafts scan sees no change;
+            // the placeholder itself must not appear in the draft list.
+            stub->setDraft(false);
+            stub->setUnread(false);
+            stub->setStarred(false);
             store->save(stub.get());
             stubIds.push_back(stub->id());
 
@@ -908,24 +1435,38 @@ void TaskProcessor::performLocalDestroyDraft(Task * task) {
     task->data()["stubIds"] = stubIds;
 }
 
+// Placeholders with no placement (the draft was never on the server) are removed here
+// too: the orphan sweep only runs at the end of a sync pass and a stub carries a
+// syncedAt lock, so nothing else would clean them up promptly.
 void TaskProcessor::performRemoteDestroyDraft(Task * task) {
     vector<string> stubIds = task->data()["stubIds"];
     auto stubs = store->findLargeSet<Message>("id", stubIds);
 
-
     for (auto & stub : stubs) {
-        if (stub->remoteUID() == 0) {
-            continue; // not synced to server at all
-        }
-        auto uids = IndexSet::indexSetWithIndex(stub->remoteUID());
-        String * path = AS_MCSTR(stub->remoteFolder()["path"].get<string>());
-
         logger->info("-- Deleting remote draft {}", stub->id());
-        _removeMessagesResilient(session, store, account->id(), path, uids);
+        _removeMessageCopiesResilient(session, store, account->id(), *stub);
 
         // remove the stub from our local cache - would eventually get removed
         // during sync, but we don't want to fetch it's body or anything
         store->remove(stub.get());
+    }
+}
+
+// The service the account's address book syncs with, which is its contacts' `source`.
+static string _contactSource(shared_ptr<Account> account) {
+    if (account->provider() == "gmail") {
+        return GOOGLE_SYNC_SOURCE;
+    }
+    if (account->syncsContactsViaGraph()) {
+        return GRAPH_SYNC_SOURCE;
+    }
+    return CARDDAV_SYNC_SOURCE;
+}
+
+// Outlook's contact lists aren't in Graph's API, so Graph accounts have no contact groups.
+static void _refuseGraphContactGroups(shared_ptr<Account> account) {
+    if (_contactSource(account) == GRAPH_SYNC_SOURCE) {
+        throw SyncException("unsupported", "Contact groups aren't available for Microsoft accounts.", false);
     }
 }
 
@@ -938,6 +1479,13 @@ void TaskProcessor::performLocalDestroyContact(Task * task) {
     {
         MailStoreTransaction transaction{store, "performLocalDestroyContact"};
         auto deleted = store->findLargeSet<Contact>("id", contactIds);
+        if (_contactSource(account) == GRAPH_SYNC_SOURCE) {
+            vector<string> graphIds {};
+            for (auto & c : deleted) {
+                graphIds.push_back(JSONString(c->info(), "id"));
+            }
+            MicrosoftContactsWorker::noteLocalChange(graphIds);
+        }
         for (auto & c : deleted) {
             c->setHidden(true);
             store->save(c.get());
@@ -952,11 +1500,33 @@ void TaskProcessor::performRemoteDestroyContact(Task * task) {
         contactIds.push_back(c["id"].get<string>());
     }
 
-    if (account->provider() == "gmail") {
+    string source = _contactSource(account);
+    if (source == GOOGLE_SYNC_SOURCE) {
         auto deleted = store->findLargeSet<Contact>("id", contactIds);
         auto gpeople = make_shared<GoogleContactsWorker>(account);
         for (auto & contact : deleted) {
             gpeople->deleteContact(contact);
+        }
+    } else if (source == GRAPH_SYNC_SOURCE) {
+        auto deleted = store->findLargeSet<Contact>("id", contactIds);
+        MicrosoftContactsWorker graph(account);
+        // One contact Graph refuses doesn't keep the rest from being deleted; the first failure is the task's.
+        std::exception_ptr failure = nullptr;
+        for (auto & contact : deleted) {
+            // Another account's Graph id means nothing to this mailbox (a 404, read as already deleted).
+            if (contact->source() != GRAPH_SYNC_SOURCE || contact->accountId() != account->id()) {
+                continue;
+            }
+            try {
+                graph.deleteContact(contact);
+            } catch (SyncException &) {
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+            }
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
         }
     } else {
 
@@ -972,6 +1542,7 @@ void TaskProcessor::performLocalSyncbackContactGroup(Task * task) {
     string id = task->data()["group"].count("id") ? task->data()["group"]["id"].get<string>() : "";
     string name = task->data()["group"]["name"].get<string>();
     shared_ptr<ContactBook> book = store->find<ContactBook>(Query().equal("accountId", account->id()));
+    _refuseGraphContactGroups(account);
 
     if (account->provider() == "gmail") {
         // Create or update ContactGroup
@@ -1055,7 +1626,8 @@ void TaskProcessor::performLocalDestroyContactGroup(Task * task) {
     string id = task->data()["group"]["id"].get<string>();
     auto deleted = store->find<ContactGroup>(Query().equal("id", id));
     if (!deleted) return;
-    
+    _refuseGraphContactGroups(account);
+
     if (account->provider() == "gmail") {
         task->data()["googleResourceName"] = deleted->googleResourceName();
         store->save(task);
@@ -1088,10 +1660,10 @@ void TaskProcessor::performLocalChangeContactGroupMembership(Task * task) {
     for (json & c : task->data()["contacts"]) {
         contactIds.push_back(c["id"].get<string>());
     }
-    auto contacts = store->findLargeSet<Contact>("id", contactIds);
     auto direction = task->data()["direction"].get<string>();
     auto groupId = task->data()["group"]["id"].get<string>();
-    
+    _refuseGraphContactGroups(account);
+
     if (account->provider() == "gmail") {
         auto group = store->find<ContactGroup>(Query().equal("id", groupId));
         auto groupMemberIds = group->getMembers(store);
@@ -1106,6 +1678,8 @@ void TaskProcessor::performLocalChangeContactGroupMembership(Task * task) {
         group->syncMembers(store, groupMemberIds);
 
     } else {
+        // Note: loaded here, not above: findLargeSet empties contactIds, which the gmail branch reads.
+        auto contacts = store->findLargeSet<Contact>("id", contactIds);
         auto contactForGroup = store->find<Contact>(Query().equal("id", groupId).equal("accountId", account->id()));
        
         contactForGroup->mutateCardInInfo([&](shared_ptr<VCard> card) {
@@ -1147,7 +1721,7 @@ void TaskProcessor::performRemoteChangeContactGroupMembership(Task * task) {
 
 void TaskProcessor::performLocalSyncbackContact(Task * task) {
     auto clientside = make_shared<Contact>(task->data()["contact"]);
-    auto source = account->provider() == "gmail" ? GOOGLE_SYNC_SOURCE : CARDDAV_SYNC_SOURCE;
+    auto source = _contactSource(account);
     if (clientside->source() != "" && clientside->source() != source) {
         logger->error("performLocalSyncbackContact: Client picked incorrect source for new contact: {} != {}", source, clientside->source());
         return;
@@ -1156,6 +1730,15 @@ void TaskProcessor::performLocalSyncbackContact(Task * task) {
     auto local = task->data()["contact"].count("id")
         ? store->find<Contact>(Query().equal("id", clientside->id()))
         : make_shared<Contact>(MailUtils::idRandomlyGenerated(), account->id(), "", CONTACT_MAX_REFS, source);
+    if (local == nullptr) {
+        throw SyncException("not-found", "Contact not found for syncback", false);
+    }
+    if (source == GRAPH_SYNC_SOURCE) {
+        // Graph takes an edit as the fields it changed: performRemote compares the client's
+        // contact with the one the row held, which is replaced below.
+        task->data()["previousInfo"] = local->info();
+        MicrosoftContactsWorker::noteLocalChange({JSONString(local->info(), "id")});
+    }
 
     // Note: The client may not be aware of all of the key/value pairs we store in contact JSON,
     // so it's JSON in the task may omit some properties. To make sure we don't damage the
@@ -1180,9 +1763,14 @@ void TaskProcessor::performRemoteSyncbackContact(Task * task) {
         return;
     }
 
-    if (account->provider() == "gmail") {
+    string source = _contactSource(account);
+    if (source == GOOGLE_SYNC_SOURCE) {
         auto gpeople = make_shared<GoogleContactsWorker>(account);
         gpeople->upsertContact(contact);
+    } else if (source == GRAPH_SYNC_SOURCE) {
+        // The edit comes from the task, not the row: a sync pass may have stored Graph's copy over it.
+        MicrosoftContactsWorker(account).upsertContact(contact, task->data()["contact"]["info"],
+                                                       task->data().value("previousInfo", json::object()));
     } else {
         auto dav = make_shared<DAVWorker>(account);
         dav->writeAndResyncContact(contact);
@@ -1190,12 +1778,31 @@ void TaskProcessor::performRemoteSyncbackContact(Task * task) {
 }
 
 
+// Graph takes an edit as the fields it changed, not as a resource: performRemote compares the
+// client's ICS with the one the row held, which the local phase is about to replace.
+static void _keepPreviousIcs(shared_ptr<Account> account, Task * task, Event * existing) {
+    if (account->syncsCalendarsViaGraph()) {
+        task->data()["previousIcs"] = existing->icsData();
+    }
+}
+
+// A Graph create gives the event Graph's UID, and with it a new row id. Tasks the client queued
+// before then, or built from the event it held, still carry the old id.
+static std::mutex replacedEventIdsMtx;
+static map<string, string> replacedEventIds;
+
+static string _currentEventId(const string & id) {
+    lock_guard<mutex> lock(replacedEventIdsMtx);
+    auto it = replacedEventIds.find(id);
+    return it == replacedEventIds.end() ? id : it->second;
+}
+
 void TaskProcessor::performLocalSyncbackEvent(Task * task) {
     json & eventJSON = task->data()["event"];
     string calendarId = task->data()["calendarId"].get<string>();
 
     // Check if event already exists
-    string eventId = eventJSON.count("id") ? eventJSON["id"].get<string>() : "";
+    string eventId = eventJSON.count("id") ? _currentEventId(eventJSON["id"].get<string>()) : "";
     shared_ptr<Event> existing = nullptr;
 
     if (eventId != "") {
@@ -1205,6 +1812,9 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
     if (existing) {
         // UPDATE: Merge client changes into existing event
         if (eventJSON.count("ics")) {
+            _keepPreviousIcs(account, task, existing.get());
+            // The server copy the edit was made on, which a sync can replace before the remote phase.
+            task->data()["baseEtag"] = existing->etag();
             existing->setIcsData(eventJSON["ics"].get<string>());
             // Re-parse ICS to update recurrence fields
             ICalendar cal(existing->icsData());
@@ -1226,7 +1836,7 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
                 }
 
                 existing->_data["rs"] = matchingEvent->DtStart.toUnix();
-                existing->_data["re"] = endOf(matchingEvent).toUnix();
+                existing->_data["re"] = endOf(matchingEvent);
                 existing->_data["icsuid"] = matchingEvent->UID;
                 existing->setRecurrenceId(matchingEvent->RecurrenceId);
                 existing->setStatus(matchingEvent->Status.empty() ? "CONFIRMED" : matchingEvent->Status);
@@ -1235,8 +1845,6 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
         store->save(existing.get());
         task->data()["event"]["id"] = existing->id();
     } else {
-        // CREATE: Generate new event with temporary ID
-        string tempId = MailUtils::idRandomlyGenerated();
         string icsData = eventJSON["ics"].get<string>();
         ICalendar cal(icsData);
 
@@ -1244,53 +1852,162 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
             throw SyncException("invalid-ics", "ICS data does not contain any events", false);
         }
 
-        // For new event creation, use the first VEVENT (typically only one)
-        // The Event constructor now handles recurrenceId from the ICalendarEvent
-        auto icsEvent = cal.Events.front();
-        Event event("", account->id(), calendarId, icsData, icsEvent);
-        event._data["id"] = tempId;  // Temporary ID until server assigns etag
-        store->save(&event);
+        // The series master is the event's identity; the file may also carry RECURRENCE-ID
+        // overrides, in any order.
+        ICalendarEvent * icsEvent = cal.Events.front();
+        for (auto & vevent : cal.Events) {
+            if (vevent->RecurrenceId.empty()) {
+                icsEvent = vevent;
+                break;
+            }
+        }
+        // The UID names the resource and the row. icalendarlib substitutes a one-byte counter
+        // ("\0", "\1", ...) for a missing or empty one.
+        const string & uid = icsEvent->UID;
+        if (uid.empty() || (uid.size() == 1 && (unsigned char)uid[0] < 0x20)) {
+            throw SyncException("invalid-ics", "VEVENT has no UID", false);
+        }
 
-        task->data()["event"]["id"] = tempId;
+        // Answering a synced invitation creates an event the calendar already holds. Match on UID
+        // and RECURRENCE-ID as runForCalendar() does, or the server answers 409 no-uid-conflict.
+        auto existing = store->find<Event>(Query()
+                                               .equal("calendarId", calendarId)
+                                               .equal("icsuid", icsEvent->UID)
+                                               .equal("recurrenceId", icsEvent->RecurrenceId));
+        if (!existing) {
+            // The Event constructor derives the id from account, calendar, UID and
+            // RECURRENCE-ID; a row can already hold that id if its UID columns were rewritten
+            // by an earlier update. Saving over it is right; inserting would violate the
+            // primary key and abort the process.
+            Event derived("", account->id(), calendarId, icsData, icsEvent);
+            existing = store->find<Event>(Query().equal("id", derived.id()));
+        }
+
+        if (existing) {
+            // Each row stores the whole resource. A file with fewer VEVENTs for this UID than
+            // the stored one would, once PUT, erase the server's exceptions to the series.
+            size_t stored = 0, incoming = 0;
+            ICalendar storedResource(existing->icsData());
+            for (auto & vevent : storedResource.Events) {
+                if (vevent->UID == icsEvent->UID) stored++;
+            }
+            for (auto & vevent : cal.Events) {
+                if (vevent->UID == icsEvent->UID) incoming++;
+            }
+            if (incoming < stored) {
+                throw SyncException("ics-incomplete",
+                                    "The calendar already holds this series with exceptions; "
+                                    "send the whole resource",
+                                    false);
+            }
+            _keepPreviousIcs(account, task, existing.get());
+            existing->applyICSEventData(existing->etag(), existing->href(), icsData, icsEvent);
+            store->save(existing.get());
+            task->data()["event"]["id"] = existing->id();
+        } else {
+            Event event("", account->id(), calendarId, icsData, icsEvent);
+            store->save(&event);
+            // Hand the id back: the client composed the event without knowing it.
+            task->data()["event"]["id"] = event.id();
+        }
     }
 
     store->save(task);
 }
 
 void TaskProcessor::performRemoteSyncbackEvent(Task * task) {
-    string eventId = task->data()["event"]["id"].get<string>();
+    // Graph takes an answer through the EventRSVPTask beside this one, which stores the outcome: a read-back
+    // here could show the meeting unanswered, and a declined meeting's rows may already be gone.
+    if (account->syncsCalendarsViaGraph() && task->data().count("rsvp")) {
+        logger->info("- Answer to event {} is left to its EventRSVPTask", task->data()["event"]["id"].get<string>());
+        return;
+    }
+
+    string eventId = _currentEventId(task->data()["event"]["id"].get<string>());
     auto event = store->find<Event>(Query().equal("id", eventId).equal("accountId", account->id()));
 
     if (event == nullptr) {
         throw SyncException("not-found", "Event not found for syncback", false);
     }
 
+    // An edit comes from its task: a sync, or an earlier task's read-back, can store the server's copy
+    // over the row after this task's local phase, as when Undo follows a move. A new event comes from
+    // its row, which neither replaces and which holds any edit made since.
+    string ics = event->href() == "" ? event->icsData() : task->data()["event"]["ics"].get<string>();
+
+    if (account->syncsCalendarsViaGraph()) {
+        string previousIcs = task->data().count("previousIcs") ? task->data()["previousIcs"].get<string>() : "";
+        string writtenId = MicrosoftCalendarWorker(account).writeEvent(event, previousIcs, ics);
+        if (writtenId != eventId) {
+            lock_guard<mutex> lock(replacedEventIdsMtx);
+            replacedEventIds[eventId] = writtenId;
+        }
+        task->data()["event"]["id"] = writtenId;
+        return;
+    }
     auto dav = make_shared<DAVWorker>(account);
-    dav->writeAndResyncEvent(event);
+    string baseEtag = task->data().count("baseEtag") ? task->data()["baseEtag"].get<string>() : event->etag();
+    // The address a new copy of an invitation was answered as can be one of the account's aliases.
+    set<string> ownAddresses{account->emailAddress()};
+    if (task->data().count("createdAnswer")) {
+        ownAddresses.insert(task->data()["createdAnswer"]["email"].get<string>());
+    }
+    dav->writeAndResyncEvent(event, ics, baseEtag, ownAddresses);
 }
 
 void TaskProcessor::performLocalDestroyEvent(Task * task) {
-    vector<string> eventIds {};
-    for (json & e : task->data()["events"]) {
-        eventIds.push_back(e["id"].get<string>());
-    }
-
-    // Mark events as hidden locally (they'll be fully removed after remote delete succeeds)
-    // Note: Unlike contacts, we don't have a "hidden" field on events, so we just
-    // leave them in place until performRemote completes.
+    // Rows go in performRemote once the server accepts: a refused DELETE leaves the ctag
+    // unchanged, so no later sync would restore rows removed here.
 }
 
 void TaskProcessor::performRemoteDestroyEvent(Task * task) {
     vector<string> eventIds {};
     for (json & e : task->data()["events"]) {
-        eventIds.push_back(e["id"].get<string>());
+        eventIds.push_back(_currentEventId(e["id"].get<string>()));
     }
 
-    auto events = store->findLargeSet<Event>("id", eventIds);
-    auto dav = make_shared<DAVWorker>(account);
+    // findLargeSet empties eventIds (MailUtils::chunksOfVector erases from it).
+    const size_t requested = eventIds.size();
 
+    auto events = store->findLargeSet<Event>("id", eventIds);
+    if (events.size() != requested) {
+        logger->warn("Destroying {} of {} requested events; the rest are no longer present",
+                     events.size(), requested);
+    }
+
+    std::function<void(shared_ptr<Event>)> deleteEvent;
+    if (account->syncsCalendarsViaGraph()) {
+        auto graph = make_shared<MicrosoftCalendarWorker>(account);
+        deleteEvent = [graph](shared_ptr<Event> event) { graph->deleteEvent(event); };
+    } else {
+        auto dav = make_shared<DAVWorker>(account);
+        deleteEvent = [dav](shared_ptr<Event> event) { dav->deleteEvent(event); };
+    }
+    // One failure must not strand the rest: this loop is the only thing that removes these rows.
+    vector<SyncException> failures {};
     for (auto & event : events) {
-        dav->deleteEvent(event);
+        try {
+            deleteEvent(event);
+        } catch (SyncException & ex) {
+            bool gone = ex.key.find("404") != string::npos || ex.key.find("410") != string::npos;
+            // Gone from the server's own href is what was asked; from a guessed one, maybe not.
+            if (gone && !event->href().empty()) {
+                logger->info("Event {} was already gone from the server; removing locally", event->id());
+                store->remove(event.get());
+                continue;
+            }
+            logger->error("Could not delete event {}: {}", event->id(), ex.toJSON().dump());
+            failures.push_back(ex);
+        }
+    }
+    if (failures.size() == 1) {
+        throw failures.front(); // the reason itself, not a count, when there is only one
+    }
+    if (!failures.empty()) {
+        throw SyncException("delete-failed",
+                            "Could not delete " + to_string(failures.size()) + " of " +
+                                to_string(events.size()) + " events; first: " + failures.front().key,
+                            false);
     }
 }
 
@@ -1405,19 +2122,517 @@ void TaskProcessor::performRemoteSyncbackMetadata(Task * task) {
     logger->info("Syncback of metadata {}:{} = {} succeeded.", id, pluginId, payload.dump());
 }
 
+/*
+ RFC 3501 6.3.4 leaves DELETE of a mailbox with children to the server: Cyrus refuses it
+ ("Mailbox has inferior hierarchical names"), and Dovecot removes the named mailbox's mail
+ but keeps its children under a \Noselect placeholder, orphans the sidebar can no longer
+ nest. The client shows the children under the folder the user deletes, so the subtree
+ goes: the children the server lists under it, deepest first, then the folder. A child that
+ holds a role (Trash, Sent, Snoozed...) is never deleted: the task fails before anything is.
+ Children are read from LIST, not the local rows, so ones not synced yet go too, and a rerun
+ after a partial failure finds only what is left. The local rows go with the next folder
+ sync, as for any folder that leaves the server.
+*/
 void TaskProcessor::performRemoteDestroyCategory(Task * task) {
     json & data = task->data();
     string accountId = task->accountId();
     string path = data["path"].get<string>();
     ErrorCode err = ErrorCode::ErrorNone;
-    
+
+    Array * remoteFolders = session->fetchAllFolders(&err);
+    if (err != ErrorNone) {
+        throw SyncException(err, "deleteFolder - fetchAllFolders");
+    }
+
+    // The folder's own delimiter says how its children are spelled ("Work/x", "INBOX.Work.x").
+    // NIL, or a folder the server does not list, has none.
+    char delimiter = 0;
+    for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
+        IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
+        if (string(remote->path()->UTF8Characters()) == path) {
+            delimiter = remote->delimiter();
+            break;
+        }
+    }
+
+    map<string, IMAPFolder *> children {};
+    if (delimiter != 0) {
+        string prefix = path + delimiter;
+        for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
+            IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
+            string remotePath = remote->path()->UTF8Characters();
+            if (remotePath.size() > prefix.size() && remotePath.compare(0, prefix.size(), prefix) == 0) {
+                children[remotePath] = remote;
+            }
+        }
+    }
+
+    if (!children.empty()) {
+        map<string, string> localRoles {};
+        for (auto & folder : store->findAll<Folder>(Query().equal("accountId", accountId))) {
+            localRoles[folder->path()] = folder->role();
+        }
+        for (auto & label : store->findAll<Label>(Query().equal("accountId", accountId))) {
+            localRoles[label->path()] = label->role();
+        }
+        for (auto & child : children) {
+            string role = localRoles.count(child.first) ? localRoles[child.first] : "";
+            if (role == "") {
+                role = MailUtils::roleForFolderViaFlags("", child.second);
+            }
+            if (role != "") {
+                throw SyncException("folder-has-role-children", "Nothing was deleted: '" + child.first + "' inside '" + path + "' is your " + role + " folder.", false);
+            }
+        }
+    }
+
+    // A child's path is longer than its parent's, so longest first is deepest first.
+    vector<string> order {};
+    for (auto & child : children) {
+        order.push_back(child.first);
+    }
+    sort(order.begin(), order.end(), [](const string & a, const string & b) { return a.size() > b.size(); });
+
+    for (auto & childPath : order) {
+        session->deleteFolder(AS_MCSTR(childPath), &err);
+        if (err != ErrorNone) {
+            // A \Noselect placeholder holds no mail, and the server may drop it by itself once
+            // its last child goes. If it is still there, the parent's DELETE below says so.
+            if (err == ErrorDelete && (children[childPath]->flags() & IMAPFolderFlagNoSelect)) {
+                logger->info("Deletion of placeholder '{}' failed; continuing.", childPath);
+                err = ErrorNone;
+                continue;
+            }
+            throw SyncException(err, "deleteFolder - child " + childPath);
+        }
+        logger->info("Deletion of folder/label '{}' (inside '{}') succeeded.", childPath, path);
+    }
+
     session->deleteFolder(AS_MCSTR(path), &err);
-    
     if (err != ErrorNone) {
         throw SyncException(err, "deleteFolder");
     }
-    
+
     logger->info("Deletion of folder/label '{}' succeeded.", path);
+}
+
+// Deletes copies from Sent on the server and drops their placements, so they leave the
+// client now rather than on the folder's next deep scan. A copy the server kept keeps its
+// placement: on a CONDSTORE server nothing would report it again until the 24h gap scan.
+static void _removeSentCopies(IMAPSession * session, MailStore * store, shared_ptr<Account> account, Folder & sent, IndexSet * uids) {
+    vector<uint32_t> removed;
+    for (unsigned int ii = 0; ii < uids->rangesCount(); ii++) {
+        for (uint64_t uid = RangeLeftBound(uids->allRanges()[ii]); uid <= RangeRightBound(uids->allRanges()[ii]); uid++) {
+            removed.push_back((uint32_t)uid);
+        }
+    }
+    if (_removeMessagesResilient(session, store, account->id(), AS_MCSTR(sent.path()), uids)) {
+        MailProcessor{account, store}.deleteVanishedPlacements(sent, removed);
+    }
+}
+
+/*
+ A sent message we appended to Sent because the server's own copy had not appeared yet may
+ get that copy minutes later: Exchange Online made one visible over IMAP ~3 min after the
+ send (2026-09-27), and each recipient of a multisend adds one carrying that recipient's
+ tracking pixel. Both arrive as more placements of the same message. Within
+ SENT_COPY_CLEANUP_WINDOW of the send, while the copy we appended is still there, every
+ other copy of the message in Sent is removed from the server and the store.
+ */
+void TaskProcessor::removeLateSentCopies(Folder & sent) {
+    AutoreleasePool pool;
+    vector<string> messageIds;
+    {
+        // Runs every pass: start from the messages dated within the window (their Date is
+        // the send time) so the account's date index keeps this off the rest of Sent.
+        SQLite::Statement query(store->db(),
+            "SELECT mf.messageId FROM Message m JOIN MessageFolder mf ON mf.messageId = m.id "
+            "WHERE m.accountId = ? AND m.date >= ? AND mf.folderId = ? AND mf.remoteUID > 0 "
+            "GROUP BY mf.messageId HAVING COUNT(*) > 1");
+        query.bind(1, account->id());
+        query.bind(2, (long long)(time(0) - SENT_COPY_CLEANUP_WINDOW));
+        query.bind(3, sent.id());
+        while (query.executeStep()) {
+            messageIds.push_back(query.getColumn("messageId").getString());
+        }
+    }
+
+    for (auto & messageId : messageIds) {
+        auto msg = store->find<Message>(Query().equal("id", messageId));
+        if (msg == nullptr || !msg->_data.count("_asc")) {
+            continue;
+        }
+        json & asc = msg->_data["_asc"];
+        if (asc["f"].get<string>() != sent.id() || asc["x"].get<time_t>() < time(0)) {
+            continue;
+        }
+        uint32_t keepUID = asc["u"].get<uint32_t>();
+        IndexSet * late = IndexSet::indexSet();
+        bool keptPresent = false;
+        for (auto & p : store->placementsForMessage(messageId)) {
+            if (p.folderId != sent.id() || p.remoteUID == 0) {
+                continue;
+            }
+            if (p.remoteUID == keepUID) {
+                keptPresent = true;
+            } else {
+                late->addIndex(p.remoteUID);
+            }
+        }
+        if (!keptPresent || late->count() == 0) {
+            continue;
+        }
+
+        if (!sent.localStatus().count(LS_SERVER_SAVES_SENT)) {
+            json initialLocalStatus = sent.localStatus();
+            sent.localStatus()[LS_SERVER_SAVES_SENT] = true;
+            store->saveFolderStatus(&sent, initialLocalStatus);
+        }
+        logger->info("- Removing {} late server copies of sent message {} from {}, keeping UID {}", late->count(), messageId, sent.path(), keepUID);
+        _removeSentCopies(session, store, account, sent, late);
+    }
+}
+
+// Sending through Microsoft Graph
+//
+// Exchange Online can refuse SMTP AUTH for a whole tenant (5.7.139), so accounts that consented
+// to Graph Mail.Send send through Graph instead. The message is created as a draft from our own
+// MIME (so Message-ID, References and the body are exactly what SMTP would have sent), oversized
+// attachments are added to the draft separately, and the draft is sent. A composed draft is marked
+// delete-after-submit, so Exchange files no Sent Items copy and the engine APPENDs its own, as
+// it does for SMTP servers that keep none: that copy has the sender's `self` body, without the
+// tracking pixel and rewritten links recipients get.
+
+static size_t _base64Length(size_t length) {
+    return 4 * ((length + 2) / 3);
+}
+
+static string _mcString(String * value, string fallback = "") {
+    return (value != nullptr && value->length() > 0) ? string(value->UTF8Characters()) : fallback;
+}
+
+// Fetched for every request: the token is cached until a minute before it expires, and a slow
+// upload of large attachments can outlast one token.
+static string _graphAccessToken(shared_ptr<Account> account) {
+    try {
+        return SharedXOAuth2TokenManager()->partsForAccount(account, OAuthTokenAudience::MicrosoftGraphMail).accessToken;
+    } catch (SyncException & ex) {
+        if (ex.isOffline()) {
+            throw SyncException("send-failed", "ErrorConnection", false);
+        }
+        throw SyncException("send-failed", "Microsoft did not authorize sending. Reconnect this account in Preferences > Accounts. " + ex.debuginfo, false);
+    }
+}
+
+// Graph ids are base64 and may contain '/' and '+'.
+static string _graphMessageURL(const string & graphId) {
+    return MicrosoftGraphURL() + "/me/messages/" + URLEscape(graphId);
+}
+
+static void _throwGraphSendFailed(const string & step, const GraphResponse & resp, const string & advice = "") {
+    string description = GraphErrorDescription(resp);
+    spdlog::get("logger")->error("-X Microsoft Graph could not {} (HTTP {}): {}", step, resp.status, description);
+    throw SyncException("send-failed", "Microsoft could not " + step + ". " + advice + description, false);
+}
+
+static void _graphDeleteQuietly(shared_ptr<Account> account, const string & messageURL) {
+    try {
+        PerformGraphRequest("DELETE", messageURL, _graphAccessToken(account));
+    } catch (std::exception & ex) {
+        spdlog::get("logger")->warn("-- Could not delete the unsent Graph draft: {}", ex.what());
+    }
+}
+
+static void _graphAddAttachment(shared_ptr<Account> account, const string & messageURL, Attachment * a) {
+    Data * data = a->data();
+    string name = _mcString(a->filename(), "attachment");
+    json item = {
+        {"name", name},
+        {"contentType", _mcString(a->mimeType(), "application/octet-stream")},
+        {"isInline", a->isInlineAttachment()},
+    };
+    if (a->contentID() != nullptr) {
+        item["contentId"] = _mcString(a->contentID());
+    }
+
+    if (data->length() < GRAPH_MIN_UPLOAD_SESSION_BYTES) {
+        spdlog::get("logger")->info("-- Adding attachment {} ({} bytes) to the Graph draft", name, data->length());
+        item["@odata.type"] = "#microsoft.graph.fileAttachment";
+        item["contentBytes"] = MailUtils::toBase64(data->bytes(), data->length());
+        auto resp = PerformGraphRequest("POST", messageURL + "/attachments", _graphAccessToken(account), item.dump());
+        if (!resp.ok()) {
+            _throwGraphSendFailed("attach " + name, resp);
+        }
+        return;
+    }
+
+    spdlog::get("logger")->info("-- Uploading attachment {} ({} bytes) to the Graph draft", name, data->length());
+    item["attachmentType"] = "file";
+    item["size"] = data->length();
+    json payload = {{"AttachmentItem", item}};
+    auto session = PerformGraphRequest("POST", messageURL + "/attachments/createUploadSession", _graphAccessToken(account), payload.dump());
+    string uploadURL = JSONString(session.body, "uploadUrl");
+    if (!session.ok() || uploadURL.empty()) {
+        _throwGraphSendFailed("start uploading " + name, session);
+    }
+
+    size_t total = data->length();
+    for (size_t offset = 0; offset < total; offset += GRAPH_UPLOAD_CHUNK_BYTES) {
+        size_t length = (std::min)((size_t)GRAPH_UPLOAD_CHUNK_BYTES, total - offset);
+        string chunk(data->bytes() + offset, length);
+        string range = "Content-Range: bytes " + to_string(offset) + "-" + to_string(offset + length - 1) + "/" + to_string(total);
+        // The upload URL carries its own credential and rejects an Authorization header.
+        auto resp = PerformGraphRequest("PUT", uploadURL, "", chunk, "application/octet-stream", {range});
+        if (!resp.ok()) {
+            _throwGraphSendFailed("upload " + name, resp);
+        }
+    }
+}
+
+static json _graphRecipients(Array * addresses) {
+    json recipients = json::array();
+    for (unsigned int i = 0; i < addresses->count(); i ++) {
+        Address * a = (Address *)addresses->objectAtIndex(i);
+        recipients.push_back({{"emailAddress", {{"name", _mcString(a->displayName())}, {"address", _mcString(a->mailbox())}}}});
+    }
+    return recipients;
+}
+
+/*
+ Sets what the MIME cannot carry, in one PATCH before the draft is sent:
+ - `from`, when it differs: Exchange replaces a MIME From naming one of the mailbox's aliases with
+   its primary address, but keeps an alias set on the draft's `from` (outlook.com alias,
+   2026-10-22). An address the mailbox may not send as still fails with ErrorSendAsDenied.
+ - `bccRecipients`: the MIME has no Bcc header, which Graph does not document honoring and which
+   must never reach the other recipients.
+ - PidTagDeleteAfterSubmit (0x0E01), when asked, so Exchange deletes the message once it is
+   submitted instead of filing it in Sent Items, as EWS does for MessageDisposition SendOnly.
+   https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagdeleteaftersubmit-canonical-property
+*/
+static void _graphPrepareDraft(shared_ptr<Account> account, const string & messageURL, Address * from, Array * bcc, const json & created, bool deleteAfterSubmit) {
+    json payload = json::object();
+    if (deleteAfterSubmit) {
+        payload["singleValueExtendedProperties"] = {{{"id", "Boolean 0x0E01"}, {"value", "true"}}};
+    }
+    if (bcc->count() > 0) {
+        payload["bccRecipients"] = _graphRecipients(bcc);
+    }
+
+    string wanted = from != nullptr ? _mcString(from->mailbox()) : "";
+    string actual = JSONString(JSONObject(JSONObject(created, "from"), "emailAddress"), "address");
+    if (wanted != "" && !equalsIgnoreCase(wanted, actual)) {
+        spdlog::get("logger")->info("-- Graph changed From to {}, restoring {}", actual, wanted);
+        payload["from"] = {{"emailAddress", {{"name", _mcString(from->displayName())}, {"address", wanted}}}};
+    }
+    if (payload.empty()) {
+        return;
+    }
+
+    auto resp = PerformGraphRequest("PATCH", messageURL, _graphAccessToken(account), payload.dump());
+    if (!resp.ok()) {
+        _throwGraphSendFailed(payload.count("from") ? "send from " + wanted : "prepare the message", resp);
+    }
+}
+
+// Removes the largest attachments from the builder until its MIME fits in one Graph request,
+// and returns them. The builder is left without them.
+static vector<Attachment *> _detachAttachmentsForGraph(MessageBuilder & builder) {
+    vector<Attachment *> detached;
+    Array * attachments = Array::array();
+    attachments->addObjectsFromArray(builder.attachments());
+    Array * related = Array::array();
+    related->addObjectsFromArray(builder.relatedAttachments());
+
+    while (_base64Length(builder.data()->length()) > GRAPH_MAX_REQUEST_BYTES) {
+        Array * owner = nullptr;
+        Attachment * largest = nullptr;
+        for (Array * list : {attachments, related}) {
+            for (unsigned int i = 0; i < list->count(); i ++) {
+                Attachment * a = (Attachment *)list->objectAtIndex(i);
+                if (largest == nullptr || a->data()->length() > largest->data()->length()) {
+                    largest = a;
+                    owner = list;
+                }
+            }
+        }
+        if (largest == nullptr) {
+            break; // the body alone is too large; Graph's 413 will say so
+        }
+        detached.push_back(largest);
+        owner->removeObject(largest);
+        builder.setAttachments(attachments);
+        builder.setRelatedAttachments(related);
+    }
+    return detached;
+}
+
+// Whether a draft whose /send got no answer or a 5xx was submitted anyway: once Exchange accepts
+// it, the draft is deleted (delete-after-submit) or at least no longer a draft.
+static bool _graphDraftWasSubmitted(shared_ptr<Account> account, const string & messageURL) {
+    for (int delay : {1, 2, 4}) {
+        std::this_thread::sleep_for(std::chrono::seconds(delay));
+        try {
+            auto resp = PerformGraphRequest("GET", messageURL + "?$select=isDraft", _graphAccessToken(account));
+            if (resp.status == 404) {
+                return true;
+            }
+            if (resp.status == 200 && resp.body.is_object() && resp.body.value("isDraft", true) == false) {
+                return true;
+            }
+        } catch (std::exception & ex) {
+            spdlog::get("logger")->warn("-- Could not check whether the message was sent: {}", ex.what());
+        }
+    }
+    return false;
+}
+
+// Creates a Graph draft from `mime`, fills it and sends it. The MIME must not carry Bcc; `bcc` is
+// set on the draft instead.
+static void _sendMIMEViaGraph(shared_ptr<Account> account, Data * mime, Address * from, Array * bcc, const vector<Attachment *> & detached, bool deleteAfterSubmit) {
+    auto logger = spdlog::get("logger");
+    string token = _graphAccessToken(account);
+
+    logger->info("-- Creating Graph draft ({} bytes of MIME, {} attachments added separately)", mime->length(), detached.size());
+
+    string encoded = MailUtils::toBase64(mime->bytes(), mime->length());
+    auto created = PerformGraphRequest("POST", MicrosoftGraphURL() + "/me/messages", token, encoded, "text/plain");
+    string graphId = JSONString(created.body, "id");
+    if (created.status != 201 || graphId.empty()) {
+        _throwGraphSendFailed("create the message", created);
+    }
+    string messageURL = _graphMessageURL(graphId);
+
+    try {
+        _graphPrepareDraft(account, messageURL, from, bcc, created.body, deleteAfterSubmit);
+        for (Attachment * a : detached) {
+            _graphAddAttachment(account, messageURL, a);
+        }
+    } catch (...) {
+        _graphDeleteQuietly(account, messageURL);
+        throw;
+    }
+
+    string sendToken;
+    try {
+        sendToken = _graphAccessToken(account);
+    } catch (...) {
+        _graphDeleteQuietly(account, messageURL);
+        throw;
+    }
+
+    logger->info("-- Sending Graph draft");
+    GraphResponse sent;
+    string lostConnection;
+    try {
+        sent = PerformGraphRequest("POST", messageURL + "/send", sendToken, "", "application/json", {}, GraphRetry::ThrottledOnly);
+    } catch (SyncException & ex) {
+        lostConnection = ex.debuginfo.empty() ? ex.key : ex.debuginfo;
+    }
+    if (lostConnection.empty() && sent.ok()) {
+        return;
+    }
+    if (lostConnection.empty() && sent.status < 500) {
+        _graphDeleteQuietly(account, messageURL);
+        _throwGraphSendFailed("send the message", sent);
+    }
+
+    // No answer, or a 5xx: Exchange may have accepted the message anyway. A draft that is still
+    // a draft is left alone, since deleting it could cancel a submission in progress. The Sent
+    // folder cannot settle it: a message submitted after we stop looking leaves no copy there.
+    if (_graphDraftWasSubmitted(account, messageURL)) {
+        logger->info("-- Exchange accepted the message despite {}", lostConnection.empty() ? "HTTP " + to_string(sent.status) : "the lost connection");
+        return;
+    }
+    static const string UNCONFIRMED = "Microsoft did not confirm whether the message was sent, and it may still be delivered. Check with a recipient before sending it again. ";
+    if (!lostConnection.empty()) {
+        throw SyncException("send-failed", "The connection to Microsoft was lost while sending. " + UNCONFIRMED + lostConnection, false);
+    }
+    _throwGraphSendFailed("send the message", sent, UNCONFIRMED);
+}
+
+// Sends a composed draft through Graph. The builder's MIME must not carry Bcc.
+static void _sendViaGraph(shared_ptr<Account> account, MessageBuilder & builder, Array * bcc) {
+    vector<Attachment *> detached = _detachAttachmentsForGraph(builder);
+    _sendMIMEViaGraph(account, builder.data(), builder.header()->from(), bcc, detached, true);
+}
+
+/*
+To do multisend, we need to hit the SMTP gateway more than once. If one request fails we stop and
+mark the task as failed, but keep track of who got the message.
+*/
+static void _sendViaSMTP(shared_ptr<Account> account, MessageBuilder & builder, Data * messageDataForSent, json & perRecipientBodies, bool plaintext, bool multisend) {
+    auto logger = spdlog::get("logger");
+    ErrorCode err = ErrorNone;
+    SMTPSession smtp;
+    SMTPProgress sprogress;
+    MailUtils::configureSessionForAccount(smtp, account);
+    string succeeded;
+
+    if (multisend) {
+        logger->info("-- Sending customized message bodies to each recipient:");
+
+        for (json::iterator it = perRecipientBodies.begin(); it != perRecipientBodies.end(); ++it) {
+            if (it.key() == "self") {
+                continue;
+            }
+        
+            logger->info("--- Sending to {}", it.key());
+            if (plaintext) {
+                builder.setTextBody(AS_MCSTR(it.value().get<string>()));
+            } else {
+                builder.setHTMLBody(AS_MCSTR(it.value().get<string>()));
+            }
+            Address * to = Address::addressWithMailbox(AS_MCSTR(it.key()));
+            Data * messageData = builder.data();
+            smtp.sendMessage(builder.header()->from(), Array::arrayWithObject(to), messageData, &sprogress, &err);
+            if (err != ErrorNone) {
+                break;
+            }
+            succeeded += "\n - " + it.key();
+        }
+
+    } else {
+        logger->info("-- Sending a single message body to all recipients:");
+        smtp.sendMessage(messageDataForSent, &sprogress, &err);
+    }
+
+    if (err != ErrorNone) {
+        int e = smtp.lastLibetpanError();
+        string es = LibEtPanCodeToTypeMap.count(e) ? LibEtPanCodeToTypeMap[e] : to_string(e);
+        logger->info("-X An SMTP error occurred: {} LibEtPan code: {}", ErrorCodeToTypeMap[err], es);
+        string advice = MailUtils::tlsFailureAdvice(err, smtp);
+        if (advice != "") {
+            logger->error("-X {}", advice);
+        }
+        String * response = smtp.lastSMTPResponse();
+        if (succeeded.size() > 0) {
+            throw SyncException("send-partially-failed", ErrorCodeToTypeMap[err] + ":::" + succeeded, false);
+        } else if (response != nullptr && string(response->UTF8Characters()).find("5.7.139") != string::npos) {
+            // Exchange Online refuses SMTP AUTH for this tenant or mailbox (or under security
+            // defaults). Reconnecting the account switches it to Graph. https://aka.ms/smtp_auth_disabled
+            throw SyncException("smtp-auth-disabled", response->UTF8Characters(), false);
+        } else {
+            throw SyncException("send-failed", ErrorCodeToTypeMap[err], false);
+        }
+    }
+}
+
+// Polls the Sent folder for copies of a just-sent message, sleeping `delays` seconds before
+// each look, until `expected` copies are visible or the delays run out.
+static IndexSet * _waitForSentCopies(IMAPSession * session, String * sentPath, const string & headerMessageId, const vector<int> & delays, size_t expected) {
+    IndexSet * uids = IndexSet::indexSet();
+    for (int delay : delays) {
+        if (delay) {
+            spdlog::get("logger")->info("-- Found {} of {} copies. Sleeping {} to wait for sent folder to settle...", uids->count(), expected, delay);
+            std::this_thread::sleep_for(std::chrono::seconds(delay));
+        }
+        uids->removeAllIndexes();
+        session->findUIDsOfRecentHeaderMessageID(sentPath, AS_MCSTR(headerMessageId), uids);
+        if (uids->count() >= expected) {
+            break;
+        }
+    }
+    return uids;
 }
 
 void TaskProcessor::performRemoteSendDraft(Task * task) {
@@ -1449,12 +2664,20 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
     logger->info("- Sending draft {}", draft.headerMessageId());
 
     // find the sent folder: folder OR label
+    bool isGmail = session->storedCapabilities()->containsIndex(IMAPCapabilityGmail);
+    bool sentIsGmailAllMail = false;
     auto sent = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "sent"));
     if (sent == nullptr) {
         sent = store->find<Label>(Query().equal("accountId", account->id()).equal("role", "sent"));
-        if (sent == nullptr) {
-            throw SyncException("no-sent-folder", "Mailspring doesn't know which folder to use for sent mail. Visit Preferences > Folders to assign a sent folder.", false);
-        }
+    }
+    if (sent == nullptr && isGmail) {
+        // The user can hide Sent Mail from IMAP. Gmail's SMTP still files the copy in All Mail
+        // with \Sent, and a copy appended there gets \Sent below.
+        sent = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "all"));
+        sentIsGmailAllMail = sent != nullptr;
+    }
+    if (sent == nullptr) {
+        throw SyncException("no-sent-folder", "Mailspring doesn't know which folder to use for sent mail. Visit Preferences > Folders to assign a sent folder.", false);
     }
     String * sentPath = AS_MCSTR(sent->path());
     logger->info("-- Identified `sent` folder: {}", sent->path());
@@ -1537,15 +2760,22 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
 
     for (json & fileJSON : draft.files()) {
         File file{fileJSON};
-        string root = MailUtils::getEnvUTF8("CONFIG_DIR_PATH") + FS_PATH_SEP + "files";
-        string path = MailUtils::pathForFile(root, &file, false);
-        
+        string path = MailUtils::pathForFile(MailUtils::filesRootPath(), &file, false);
+        // attachmentWithContentsOfFile reads a missing file as an empty attachment, which would go out as 0 bytes.
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::u8path(path), ec)) {
+            throw SyncException("send-failed", "The attachment \"" + file.filename() + "\" is missing from Mailspring's files. Remove it from the draft and attach it again.", false);
+        }
+
 #ifdef _MSC_VER
         wstring_convert<codecvt_utf8<wchar_t>, wchar_t> convert;
         Attachment * a = Attachment::attachmentWithContentsOfFile(AS_WIDE_MCSTR(convert.from_bytes(path)));
 #else
         Attachment * a = Attachment::attachmentWithContentsOfFile(AS_MCSTR(path));
 #endif
+
+        // mailcore names the attachment after the path, whose last part is the name on disk.
+        a->setFilename(AS_MCSTR(file.filename()));
 
         if (file.contentId().is_string()) {
             a->setContentID(AS_MCSTR(file.contentId().get<string>()));
@@ -1559,94 +2789,63 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
     // Save the message data / body we'll write to the sent folder
     Data * messageDataForSent = builder.data();
 
-    /*
-    OK! If we've reached this point we're going to deliver the message. To do multisend,
-    we need to hit the SMTP gateway more than once. If one request fails we stop and mark
-    the task as failed, but keep track of who got the message.
-    */
+    bool viaGraph = account->sendsViaGraph();
 
-    SMTPSession smtp;
-    SMTPProgress sprogress;
-    MailUtils::configureSessionForAccount(smtp, account);
-    string succeeded;
-
-    if (multisend) {
-        logger->info("-- Sending customized message bodies to each recipient:");
-
-        for (json::iterator it = perRecipientBodies.begin(); it != perRecipientBodies.end(); ++it) {
-            if (it.key() == "self") {
-                continue;
-            }
-            
-            logger->info("--- Sending to {}", it.key());
+    if (viaGraph) {
+        // Graph sends one message to every recipient and has no separate envelope, so the only
+        // separate body it can use is `self`, for the Sent copy. Recipients get the draft's body.
+        if (multisend && perRecipientBodies.size() > 1) {
+            throw SyncException("send-failed", "Separate per-recipient bodies cannot be sent through Microsoft Graph.", false);
+        }
+        if (multisend) {
             if (plaintext) {
-                builder.setTextBody(AS_MCSTR(it.value().get<string>()));
+                builder.setTextBody(AS_MCSTR(body));
             } else {
-                builder.setHTMLBody(AS_MCSTR(it.value().get<string>()));
+                builder.setHTMLBody(AS_MCSTR(body));
             }
-            Address * to = Address::addressWithMailbox(AS_MCSTR(it.key()));
-            Data * messageData = builder.data();
-            smtp.sendMessage(builder.header()->from(), Array::arrayWithObject(to), messageData, &sprogress, &err);
-            if (err != ErrorNone) {
-                break;
-            }
-            succeeded += "\n - " + it.key();
         }
-
+        builder.header()->setBcc(Array::array());
+        logger->info("-- Sending through Microsoft Graph:");
+        _sendViaGraph(account, builder, bcc);
     } else {
-        logger->info("-- Sending a single message body to all recipients:");
-        smtp.sendMessage(messageDataForSent, &sprogress, &err);
-    }
-    
-    if (err != ErrorNone) {
-        int e = smtp.lastLibetpanError();
-        string es = LibEtPanCodeToTypeMap.count(e) ? LibEtPanCodeToTypeMap[e] : to_string(e);
-        logger->info("-X An SMTP error occurred: {} LibEtPan code: {}", ErrorCodeToTypeMap[err], es);
-        if (succeeded.size() > 0) {
-            throw SyncException("send-partially-failed", ErrorCodeToTypeMap[err] + ":::" + succeeded, false);
-        } else {
-            throw SyncException("send-failed", ErrorCodeToTypeMap[err], false);
-        }
+        _sendViaSMTP(account, builder, messageDataForSent, perRecipientBodies, plaintext, multisend);
     }
     
     /* 
      Sending complete! First, delete the draft from the server so the user knows it has been sent
      and we don't re-sync it to the app after we delete it below.
      */
-    if (draft.remoteUID() != 0) {
-        auto uids = IndexSet::indexSetWithIndex(draft.remoteUID());
-        String * path = AS_MCSTR(draft.remoteFolder()["path"].get<string>());
-        
-        logger->info("-- Deleting remote draft with UID {}", draft.remoteUID());
-        _removeMessagesResilient(session, store, account->id(), path, uids);
-    }
+    _removeMessageCopiesResilient(session, store, account->id(), draft);
 
      /* Next, scan the sent folder for the message(s) we just sent through the SMTP
      gateway and clean them up. Some mail servers automatically place messages in the sent
-     folder, others don't.
+     folder, others don't. A Graph send leaves none (delete-after-submit), so it goes straight
+     to the APPEND below.
      */
     uint32_t sentFolderMessageUID = 0;
-    {
-        // grab the last few items in the sent folder... we know we don't need more than 10
-        // because multisend is capped.
-        int tries = 0;
-        int delay[] = {0, 1, 1, 2, 2};
-        IndexSet * uids = IndexSet::indexSet();
-        
-        while (tries < 4 && uids->count() == 0) {
-            if (delay[tries]) {
-                logger->info("-- No messages found. Sleeping {} to wait for sent folder to settle...", delay[tries]);
-				std::this_thread::sleep_for(std::chrono::seconds(delay[tries]));
-            }
-            tries ++;
-            session->findUIDsOfRecentHeaderMessageID(sentPath, AS_MCSTR(draft.headerMessageId()), uids);
+    bool appendedToSent = false;
+    if (!viaGraph) {
+        // Exchange Online files its copy 0.5-3.5 s after the SMTP 250, sometimes 6-8 s, and
+        // was seen to take ~3 min (76 sends, 2026-09-27); Gmail, Yahoo and Zoho file one too,
+        // iCloud and Fastmail by default do not. A Sent folder where a copy has turned up
+        // before is given longer, so providers that never file one don't slow every send.
+        // A multisend is one SMTP submission per recipient, and the server files one copy each.
+        bool serverSaves = sent->localStatus().count(LS_SERVER_SAVES_SENT) > 0;
+        vector<int> delays = serverSaves ? vector<int>{0, 1, 1, 2, 2, 3, 3} : vector<int>{0, 1, 1, 2};
+        size_t expected = multisend ? perRecipientBodies.size() - 1 : 1;
+        IndexSet * uids = _waitForSentCopies(session, sentPath, draft.headerMessageId(), delays, expected);
+
+        if (uids->count() > 0 && !serverSaves) {
+            json initialLocalStatus = sent->localStatus();
+            sent->localStatus()[LS_SERVER_SAVES_SENT] = true;
+            store->saveFolderStatus(sent.get(), initialLocalStatus);
         }
-    
+
         if (multisend && (uids->count() > 0)) {
             // If we sent separate messages to each recipient, we end up with a bunch of sent
             // messages. Delete all of them since they contain the targeted bodies with link/open tracking.
             logger->info("-- Deleting {} messages added to {} by the SMTP gateway.", uids->count(), sentPath->UTF8Characters());
-            _removeMessagesResilient(session, store, account->id(), sentPath, uids);
+            _removeSentCopies(session, store, account, *sent, uids);
             
             // In Gmail, moving the messages from Sent -> Trash and expunging them just places them in All Mail
             // for some reason. Deleting them AGAIN from All Mail works properly, so we do that here.
@@ -1660,13 +2859,12 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
                 }
             }
 
-        } else if (!multisend && (uids->count() == 1)) {
-            // If we find a single message in the sent folder, we'll move forward with that one.
+        } else if (!multisend && (uids->count() > 0)) {
             sentFolderMessageUID = (uint32_t)uids->allRanges()[0].location;
-            logger->info("-- Found a message added to the sent folder by the SMTP gateway (UID {})", sentFolderMessageUID);
+            logger->info("-- Found a message added to the sent folder by the SMTP gateway (UID {}, {} copies)", sentFolderMessageUID, uids->count());
             
         } else {
-            logger->info("-- No messages matching the message-id were found in the Sent folder.", uids->count());
+            logger->info("-- No messages matching the message-id were found in the Sent folder.");
         }
         
         if (err != ErrorNone) {
@@ -1683,16 +2881,21 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
         if (err != ErrorNone) {
             logger->error("-X IMAP Error: {}. Could not place a message into the Sent folder. This means no metadata will be attached!", ErrorCodeToTypeMap[err]);
             err = ErrorNone;
+        } else {
+            appendedToSent = true;
         }
 
         // If the user is on Gmail and the thread had labels, apply those same
         // labels to the new sent message. Otherwise the thread moves /only/ to
         // the sent folder.
-        if (session->storedCapabilities()->containsIndex(IMAPCapabilityGmail)) {
+        if (isGmail && sentFolderMessageUID != 0) {
+            Array * xgmValues = Array::array();
+            if (sentIsGmailAllMail) {
+                xgmValues->addObject(MCSTR("\\Sent"));
+            }
             if (draft.threadId() != "") {
                 auto thread = store->find<Thread>(Query().equal("id", draft.threadId()));
                 if (thread) {
-                    Array * xgmValues = Array::array();
                     for (auto & l : thread->labels()) {
                         string role = l["role"].get<string>();
                         if (role == "inbox" || role == "sent" || role == "drafts") { continue; }
@@ -1700,11 +2903,13 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
                         logger->info("-- Will add label to new message: {}", xgm);
                         xgmValues->addObject(AS_MCSTR(xgm));
                     }
-                    session->storeLabelsByUID(sentPath, IndexSet::indexSetWithIndex(sentFolderMessageUID), IMAPStoreFlagsRequestKindAdd, xgmValues, &err);
-                    if (err != ErrorNone) {
-                        logger->error("-X IMAP Error: {}. Could not add labels to new message in sent folder. This means the thread may disappear from the inbox.", ErrorCodeToTypeMap[err]);
-                        err = ErrorNone;
-                    }
+                }
+            }
+            if (xgmValues->count() > 0) {
+                session->storeLabelsByUID(sentPath, IndexSet::indexSetWithIndex(sentFolderMessageUID), IMAPStoreFlagsRequestKindAdd, xgmValues, &err);
+                if (err != ErrorNone) {
+                    logger->error("-X IMAP Error: {}. Could not add labels to new message in sent folder. This means the thread may disappear from the inbox.", ErrorCodeToTypeMap[err]);
+                    err = ErrorNone;
                 }
             }
         }
@@ -1724,26 +2929,55 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
      Note: Yes, it's a bit weird that we sync up a message to the sent folder and then
      immediately pull it's attributes, but we want to get the Thread ID on Gmail, etc.
      We don't pull down the entire message body.
+
+     On Gmail the sent "folder" is a label and the copy's real home is All Mail, the one
+     folder the sync worker SELECTs. The placement is recorded there when Gmail already
+     shows the message in All Mail; if it lags, the copy is filed under the Sent label
+     for now and the next All Mail scan replaces that transient placement (Gmail keeps
+     one placement per message - see MailStore::removePlacementsOutsideFolder).
      */
 
     MailProcessor processor{account, store};
     shared_ptr<Message> localMessage = nullptr;
     IMAPMessage * remoteMessage = nullptr;
-    
-    logger->info("-- Syncing sent message (UID {}) to the local mail store", sentFolderMessageUID);
+    shared_ptr<Folder> placementFolder = sent;
+    String * placementPath = sentPath;
+    uint32_t placementUID = sentFolderMessageUID;
+
     IMAPMessagesRequestKind kind = (IMAPMessagesRequestKind)(IMAPMessagesRequestKindHeaders | IMAPMessagesRequestKindFlags);
     if (session->storedCapabilities()->containsIndex(IMAPCapabilityGmail)) {
         kind = (IMAPMessagesRequestKind)(kind | IMAPMessagesRequestKindGmailLabels | IMAPMessagesRequestKindGmailThreadID | IMAPMessagesRequestKindGmailMessageID);
+
+        auto all = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "all"));
+        if (all != nullptr) {
+            String * allPath = AS_MCSTR(all->path());
+            IndexSet * allUIDs = IndexSet::indexSet();
+            session->select(allPath, &err);
+            if (err == ErrorNone) {
+                session->findUIDsOfRecentHeaderMessageID(allPath, AS_MCSTR(draft.headerMessageId()), allUIDs);
+            }
+            err = ErrorNone;
+            if (allUIDs->count() == 1) {
+                placementFolder = all;
+                placementPath = allPath;
+                placementUID = (uint32_t)allUIDs->allRanges()[0].location;
+                logger->info("-- Found the sent message in {} (UID {})", all->path(), placementUID);
+            } else {
+                logger->info("-- Sent message not yet visible in {} ({} matches), recording it under {} until the next scan", all->path(), allUIDs->count(), sent->path());
+            }
+        }
     }
+
+    logger->info("-- Syncing sent message ({} UID {}) to the local mail store", placementFolder->path(), placementUID);
     
     // Important: Courier (and maybe other IMAP servers) won't show us new messages we've created
     // in the folder unless we re-select the folder. (I think they're treating UIDs like sequence
     // numbers?). We must re-select the sent folder to pull down the message we created.
-    session->select(sentPath, &err);
+    session->select(placementPath, &err);
 
     time_t syncDataTimestamp = time(0);
-    IndexSet * uids = IndexSet::indexSetWithIndex(sentFolderMessageUID);
-    Array * remote = session->fetchMessagesByUID(sentPath, kind, uids, nullptr, &err);
+    IndexSet * uids = IndexSet::indexSetWithIndex(placementUID);
+    Array * remote = session->fetchMessagesByUID(placementPath, kind, uids, nullptr, &err);
 
     // Delete the draft. We do this as close as possible to when we write the message in
     // so there isn't any flicker in the client, but before error checking because we always
@@ -1761,15 +2995,28 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
 
     MessageParser * messageParser = MessageParser::messageParserWithData(messageDataForSent);
     remoteMessage = (IMAPMessage *)(remote->lastObject());
-    localMessage = processor.insertFallbackToUpdateMessage(remoteMessage, *sent, syncDataTimestamp);
+    localMessage = processor.insertFallbackToUpdateMessage(remoteMessage, *placementFolder, syncDataTimestamp);
     if (localMessage == nullptr) {
         logger->error("-X Error: processor.insert did not return a message.");
         return;
     }
 
     processor.retrievedMessageBody(localMessage.get(), messageParser);
+
+    // A copy the server files after we gave up waiting for it is removed by a later scan of
+    // Sent (removeLateSentCopies), which keeps the one we appended. `_asc` is that copy.
+    if (appendedToSent && placementFolder->id() == sent->id()) {
+        MailStoreTransaction transaction{store, "performRemoteSendDraft"};
+        auto fresh = store->find<Message>(Query().equal("id", localMessage->id()));
+        if (fresh != nullptr) {
+            fresh->_data["_asc"] = {{"f", sent->id()}, {"u", placementUID}, {"x", time(0) + SENT_COPY_CLEANUP_WINDOW}};
+            store->save(fresh.get());
+            store->unsafeEraseTransactionDeltas();
+            transaction.commit();
+        }
+    }
     
-    logger->info("-- Synced sent message (Sent UID {} = Local ID {})", sentFolderMessageUID, localMessage->id());
+    logger->info("-- Synced sent message ({} UID {} = Local ID {})", placementFolder->path(), placementUID, localMessage->id());
     
     // retrieve the new message and queue metadata tasks on it.
     // Metadata entries whose pluginId starts with "thread:" are promoted to the
@@ -1871,27 +3118,15 @@ void TaskProcessor::performRemoteExpungeAllInFolder(Task * task) {
     }
     logger->info("-- Expunged {}", path);
     
-    // delete all the local messages in the folder. We do this in performRemote
-    // because we don't want to block in performLocal for this long. We also pause
-    // as we go to allow the app to recover from the mass deletions.
-    auto all = store->findAll<Message>(Query().equal("accountId", task->accountId()).equal("remoteFolderId", id));
-    for (auto block : MailUtils::chunksOfVector(all, 100)) {
-        {
-            MailStoreTransaction t {store};
-            for (auto msg : block) {
-                store->remove(msg.get());
-            }
-            t.commit();
-        }
-        logger->info("-- Deleted {} local messages", block.size());
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    }
+    // Drop the folder's placements and rewrite the affected messages. This runs in
+    // performRemote because it takes too long for performLocal, in chunks with a pause so
+    // the app can keep up with the mass deletion.
+    MailProcessor processor{account, store};
+    processor.detachMessagesFromFolder(id, std::chrono::milliseconds(300));
 }
 
 void TaskProcessor::performRemoteGetMessageRFC2822(Task * task) {
     AutoreleasePool pool;
-    IMAPProgress cb;
-    ErrorCode err = ErrorNone;
     const auto id = task->data()["messageId"].get<string>();
     const auto filepath = task->data()["filepath"].get<string>();
     
@@ -1900,14 +3135,26 @@ void TaskProcessor::performRemoteGetMessageRFC2822(Task * task) {
         throw SyncException("not-found", "Message not found for RFC2822 fetch", false);
     }
 
-    Data * data = session->fetchMessageByUID(AS_MCSTR(msg->remoteFolder()["path"].get<string>()), msg->remoteUID(), &cb, &err);
-    if (err != ErrorNone) {
-        logger->error("Unable to fetch rfc2822 for message (UID {}). Error {}", msg->remoteUID(), ErrorCodeToTypeMap[err]);
-        throw SyncException(err, "performRemoteGetMessageRFC2822");
+    Data * data = nullptr;
+    for (auto & copy : store->fetchableCopiesOfMessage(*msg)) {
+        IMAPProgress cb;
+        ErrorCode err = ErrorNone;
+        data = session->fetchMessageByUID(AS_MCSTR(copy.folder->path()), copy.uid, &cb, &err);
+        if (err != ErrorNone) {
+            logger->error("Unable to fetch rfc2822 for message ({} UID {}). Error {}", copy.folder->path(), copy.uid, ErrorCodeToTypeMap[err]);
+            if (err == ErrorFetch) {
+                data = nullptr;
+                continue; // this copy may have been expunged since our last scan
+            }
+            throw SyncException(err, "performRemoteGetMessageRFC2822");
+        }
+        if (data != nullptr) {
+            break;
+        }
+        logger->error("fetchMessageByUID returned null data for message ({} UID {})", copy.folder->path(), copy.uid);
     }
     if (data == nullptr) {
-        logger->error("fetchMessageByUID returned null data for message (UID {})", msg->remoteUID());
-        throw SyncException(ErrorFetch, "performRemoteGetMessageRFC2822 - null data");
+        throw SyncException(ErrorFetch, "performRemoteGetMessageRFC2822 - no copy on the server");
     }
 #ifdef _MSC_VER
     wstring_convert<codecvt_utf8<wchar_t>, wchar_t> convert;
@@ -1995,8 +3242,19 @@ void TaskProcessor::performRemoteGetManyRFC2822(Task * task) {
     const auto outputDir = task->data()["outputDir"].get<string>();
 
     // Get total count without loading all message objects into memory
-    auto countQuery = Query().equal("accountId", task->accountId()).equal("remoteFolderId", folderId);
-    int total = store->count<Message>(countQuery);
+    int total = 0;
+    {
+        // The same join as the page query below, so a placement whose Message row is
+        // missing is not counted as an export that never happens.
+        SQLite::Statement count(store->db(),
+            "SELECT COUNT(*) FROM MessageFolder INNER JOIN Message ON Message.id = MessageFolder.messageId "
+            "WHERE MessageFolder.accountId = ? AND MessageFolder.folderId = ? AND MessageFolder.remoteUID > 0");
+        count.bind(1, task->accountId());
+        count.bind(2, folderId);
+        if (count.executeStep()) {
+            total = count.getColumn(0).getInt();
+        }
+    }
 
     // Initialize or resume progress
     json progress;
@@ -2029,26 +3287,46 @@ void TaskProcessor::performRemoteGetManyRFC2822(Task * task) {
     int failed = progress["failed"].get<int>();
     const int chunkSize = 50;
 
-    // Paginate through messages ordered by remoteUID ascending, using a cursor
-    // to avoid skipping/duplicating messages if the folder changes during export.
-    // This uses the MessageUIDScanIndex (accountId, remoteFolderId, remoteUID).
+    // Paginate through the folder's placements ordered by remoteUID ascending, using a
+    // cursor to avoid skipping/duplicating messages if the folder changes during export.
+    // This walks MessageFolderUIDIndex (accountId, folderId, remoteUID) and joins the
+    // Message row only for the subject and date the filename needs.
+    struct Export {
+        uint32_t uid;
+        string id;
+        string subject;
+        time_t date;
+    };
     while (true) {
         AutoreleasePool pool;
 
-        auto chunkQuery = Query()
-            .equal("accountId", task->accountId())
-            .equal("remoteFolderId", folderId)
-            .gt("remoteUID", (double)cursorUID)
-            .orderBy("remoteUID", "ASC")
-            .limit(chunkSize);
-        auto messages = store->findAll<Message>(chunkQuery);
+        vector<Export> messages;
+        {
+            SQLite::Statement page(store->db(),
+                "SELECT MessageFolder.remoteUID, Message.id, Message.subject, Message.date FROM MessageFolder "
+                "INNER JOIN Message ON Message.id = MessageFolder.messageId "
+                "WHERE MessageFolder.accountId = ? AND MessageFolder.folderId = ? AND MessageFolder.remoteUID > ? "
+                "ORDER BY MessageFolder.remoteUID ASC LIMIT ?");
+            page.bind(1, task->accountId());
+            page.bind(2, folderId);
+            page.bind(3, (long long)cursorUID);
+            page.bind(4, chunkSize);
+            while (page.executeStep()) {
+                messages.push_back({
+                    (uint32_t)page.getColumn(0).getInt64(),
+                    page.getColumn(1).getString(),
+                    page.getColumn(2).isNull() ? "" : page.getColumn(2).getString(),
+                    (time_t)page.getColumn(3).getDouble(),
+                });
+            }
+        }
 
         if (messages.empty()) {
             break;
         }
 
         for (auto & msg : messages) {
-            std::string filename = sanitizeEmlFilename(msg->subject(), msg->date(), globalIndex);
+            std::string filename = sanitizeEmlFilename(msg.subject, msg.date, globalIndex);
             std::string filepath = outputDir + FS_PATH_SEP + filename;
 
             IMAPProgress cb;
@@ -2056,7 +3334,7 @@ void TaskProcessor::performRemoteGetManyRFC2822(Task * task) {
 
             try {
                 Data * data = session->fetchMessageByUID(
-                    AS_MCSTR(folderPath), msg->remoteUID(), &cb, &err);
+                    AS_MCSTR(folderPath), msg.uid, &cb, &err);
 
                 if (err != ErrorNone) {
                     throw SyncException(err, "GetManyRFC2822 fetch");
@@ -2071,20 +3349,20 @@ void TaskProcessor::performRemoteGetManyRFC2822(Task * task) {
 #else
                 data->writeToFile(AS_MCSTR(filepath));
 #endif
-                setFileModificationTime(filepath, msg->date());
+                setFileModificationTime(filepath, msg.date);
                 exported++;
             } catch (SyncException & ex) {
                 logger->error("GetManyRFC2822: failed to export message {} (UID {}): {}",
-                    msg->id(), msg->remoteUID(), ex.toJSON().dump());
+                    msg.id, msg.uid, ex.toJSON().dump());
                 failed++;
                 json errEntry;
-                errEntry["messageId"] = msg->id();
-                errEntry["subject"] = msg->subject();
+                errEntry["messageId"] = msg.id;
+                errEntry["subject"] = msg.subject;
                 errEntry["error"] = ex.toJSON()["error"];
                 progress["errors"].push_back(errEntry);
             }
 
-            cursorUID = msg->remoteUID();
+            cursorUID = msg.uid;
             globalIndex++;
         }
 
@@ -2145,6 +3423,134 @@ void TaskProcessor::performRemoteGetManyRFC2822(Task * task) {
         exported, total, failed);
 }
 
+/*
+ The body of a base64 MIME part: 76-character lines, each CRLF-terminated, per RFC 2045
+ section 6.8. mailcore's base64String() (MCEncodeBase64 in
+ Vendor/mailcore2/src/core/basetypes/MCBase64.c) writes no line breaks at all, so a calendar
+ part of a few hundred bytes already exceeds that limit, and past about 740 input bytes the one
+ line also exceeds RFC 5321's 1000-octet line limit, which an MTA may enforce by refusing or
+ truncating the message. A guest list and a description get an invitation there easily.
+ */
+static string base64PartBody(String * text) {
+    string bytes = text->dataUsingEncoding("utf-8")->base64String()->UTF8Characters();
+    const size_t width = 76;
+    string out;
+    out.reserve(bytes.size() + (bytes.size() / width + 1) * 2);
+    for (size_t i = 0; i < bytes.size(); i += width) {
+        out += bytes.substr(i, width);
+        out += "\r\n";
+    }
+    return out;
+}
+
+/*
+ A slot as a person reads it: "Fri, Oct 9, 2026 at 2:30 PM to 3:00 PM CDT", crossing a day
+ "... at 11:00 PM to Sat, Oct 10, 2026 at 1:00 AM CDT", all-day "Fri, Oct 9, 2026" or
+ "Fri, Oct 9 to Sat, Oct 10, 2026" (DTEND is exclusive, RFC 5545 section 3.6.1). With a zone,
+ start and end are that zone's wall clock and it is named as written ("9:00 AM to 10:00 AM
+ America/Los_Angeles"), since the engine has no zone database; without one they are instants
+ read in this machine's zone. The recipient's calendar takes the exact instant from the
+ text/calendar part.
+ */
+static string readableSlot(time_t start, time_t end, bool allDay, const string & zone) {
+    auto read = [&zone](time_t when) {
+        struct tm parts {};
+#ifdef _MSC_VER
+        if (zone.empty()) localtime_s(&parts, &when); else gmtime_s(&parts, &when);
+#else
+        if (zone.empty()) localtime_r(&when, &parts); else gmtime_r(&when, &parts);
+#endif
+        return parts;
+    };
+    auto day = [](const struct tm & parts, bool withYear) {
+        char buffer[32];
+        strftime(buffer, sizeof(buffer), "%a, %b ", &parts);
+        string out = string(buffer) + to_string(parts.tm_mday);
+        return withYear ? out + ", " + to_string(parts.tm_year + 1900) : out;
+    };
+    auto clock = [](const struct tm & parts) {
+        char minute[4];
+        snprintf(minute, sizeof(minute), "%02d", parts.tm_min);
+        int hour = parts.tm_hour % 12 == 0 ? 12 : parts.tm_hour % 12;
+        return to_string(hour) + ":" + minute + (parts.tm_hour < 12 ? " AM" : " PM");
+    };
+    struct tm from = read(start);
+    if (allDay) {
+        // The exclusive DTEND is the midnight after the last day; a missing DTEND is one day.
+        struct tm to = read(end > start ? end - 1 : start);
+        bool sameDay = from.tm_year == to.tm_year && from.tm_yday == to.tm_yday;
+        return sameDay ? day(from, true) : day(from, false) + " to " + day(to, true);
+    }
+    char zoneHere[64];
+    strftime(zoneHere, sizeof(zoneHere), "%Z", &from);
+    string out = day(from, true) + " at " + clock(from);
+    if (end > start) {
+        struct tm to = read(end);
+        bool sameDay = from.tm_year == to.tm_year && from.tm_yday == to.tm_yday;
+        out += " to " + (sameDay ? clock(to) : day(to, true) + " at " + clock(to));
+    }
+    return out + " " + (zone.empty() ? string(zoneHere) : zone);
+}
+
+/** What places a DATE-TIME for readableSlot: a zoned value's wall clock, read as if UTC, else its instant. */
+static time_t slotSeconds(Date value) {
+    if (!value.TzId.empty()) {
+        value.IsUTC = true;
+    }
+    return value.toUnix();
+}
+
+static string readableSlot(ICalendarEvent * event) {
+    time_t from = slotSeconds(event->DtStart);
+    time_t to = event->DtEnd.IsEmpty() ? from + (event->EndUnix() - event->DtStart.toUnix())
+                                       : slotSeconds(event->DtEnd);
+    return readableSlot(from, to, !event->DtStart.WithTime, event->DtStart.TzId);
+}
+
+/*
+ The slot the organizer last sent for what a COUNTER counters, from the calendar's copy of the
+ invitation; empty when no calendar holds the UID. A COUNTER names only the proposed time
+ (RFC 5546 section 3.2.7). Each row stores the whole resource, so the countered occurrence is
+ the exception VEVENT whose RECURRENCE-ID it names, otherwise an unmoved occurrence starting
+ at that RECURRENCE-ID for the series' duration, and without a RECURRENCE-ID the master.
+ */
+static string currentSlotOfCountered(MailStore * store, string accountId, ICalendarEvent * counter) {
+    auto rows = store->findAll<Event>(Query().equal("accountId", accountId).equal("icsuid", counter->UID));
+    if (rows.empty()) {
+        return "";
+    }
+    ICalendar stored(rows.front()->icsData());
+    Date countered;
+    if (!counter->RecurrenceId.empty()) {
+        countered = counter->RecurrenceId;
+        countered.TzId = counter->RecurrenceIdTzId;
+    }
+    ICalendarEvent * master = nullptr;
+    for (auto & vevent : stored.Events) {
+        if (vevent->UID != counter->UID) {
+            continue;
+        }
+        if (vevent->RecurrenceId.empty()) {
+            master = vevent;
+            continue;
+        }
+        Date recurrenceId;
+        recurrenceId = vevent->RecurrenceId;
+        if (!countered.IsEmpty() && recurrenceId.toUnix() == countered.toUnix()) {
+            return readableSlot(vevent);
+        }
+    }
+    if (!master) {
+        return "";
+    }
+    if (countered.IsEmpty()) {
+        return readableSlot(master);
+    }
+    time_t duration = master->EndUnix() - master->DtStart.toUnix();
+    time_t from = slotSeconds(countered);
+    return readableSlot(from, from + duration, !master->DtStart.WithTime, countered.TzId);
+}
+
 void TaskProcessor::performRemoteSendRSVP(Task * task) {
     AutoreleasePool pool;
     ErrorCode err = ErrorNone;
@@ -2162,13 +3568,22 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
         ? task->data()["icsRSVPStatus"].get<string>()
         : "ACCEPTED";
 
+    // The iTIP method being sent to the organizer. REPLY answers the invitation; COUNTER
+    // proposes a different time (RFC 5546 section 3.2.7). Absent means REPLY.
+    string method = task->data().count("method")
+        ? task->data()["method"].get<string>()
+        : "REPLY";
+    if (method != "REPLY" && method != "COUNTER") {
+        throw SyncException("invalid-ics", "Unsupported iTIP method: " + method, false);
+    }
+
     // =========================================================================
     // RFC 5546/6047 Validation
     // =========================================================================
 
-    // Validation 1: Check ICS contains METHOD:REPLY (RFC 5546 requirement)
-    if (ics.find("METHOD:REPLY") == string::npos) {
-        throw SyncException("invalid-ics", "ICS data must contain METHOD:REPLY for an RSVP response", false);
+    // Validation 1: the ICS must declare the method we're sending it as (RFC 5546)
+    if (ics.find("METHOD:" + method) == string::npos) {
+        throw SyncException("invalid-ics", "ICS data must contain METHOD:" + method, false);
     }
 
     // Parse the ICS to validate and extract event information
@@ -2183,55 +3598,85 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
     // Validation 2: UID is required (RFC 5546 Section 3.2.3 - MUST match original REQUEST)
     if (event->UID.empty()) {
         throw SyncException("invalid-ics",
-            "ICS REPLY must contain UID property matching the original invitation", false);
+            "ICS " + method + " must contain UID property matching the original invitation", false);
     }
 
     // Validation 3: DTSTAMP is required (RFC 5546 Section 3.2.3)
     if (event->DtStamp.IsEmpty()) {
         throw SyncException("invalid-ics",
-            "ICS REPLY must contain DTSTAMP property", false);
+            "ICS " + method + " must contain DTSTAMP property", false);
     }
 
     // Validation 4: ORGANIZER is required (RFC 5546 Section 3.2.3)
     if (event->Organizer.empty()) {
         throw SyncException("invalid-ics",
-            "ICS REPLY must contain ORGANIZER property", false);
+            "ICS " + method + " must contain ORGANIZER property", false);
     }
 
-    // Validation 5: REPLY must contain exactly one ATTENDEE (RFC 5546 Section 3.2.3)
-    if (event->Attendees.size() != 1) {
+    // Validation 5: a REPLY carries exactly one ATTENDEE, the person replying (RFC 5546
+    // Section 3.2.3). A COUNTER carries the proposing attendee and may repeat the rest of
+    // the guest list, so it only needs at least one (Section 3.2.7).
+    if (method == "REPLY" && event->Attendees.size() != 1) {
         throw SyncException("invalid-ics",
             "ICS REPLY must contain exactly one ATTENDEE (the replying user), found " + to_string(event->Attendees.size()), false);
     }
-
-    // Validation 6: Check ATTENDEE has valid PARTSTAT (RFC 5545 Section 3.2.12)
-    bool hasValidPartstat = (ics.find("PARTSTAT=ACCEPTED") != string::npos ||
-                             ics.find("PARTSTAT=DECLINED") != string::npos ||
-                             ics.find("PARTSTAT=TENTATIVE") != string::npos);
-    if (!hasValidPartstat) {
+    if (method == "COUNTER" && event->Attendees.empty()) {
         throw SyncException("invalid-ics",
-            "ATTENDEE must have valid PARTSTAT parameter (ACCEPTED, DECLINED, or TENTATIVE)", false);
+            "ICS COUNTER must contain the ATTENDEE making the proposal", false);
     }
 
-    // Extract attendee email for From address validation
-    // The ICalendar library returns attendee as "Name <email>" or just "email"
-    string attendeeInfo = event->Attendees.front();
-    string attendeeEmail;
-    size_t emailStart = attendeeInfo.find('<');
-    size_t emailEnd = attendeeInfo.find('>');
-    if (emailStart != string::npos && emailEnd != string::npos && emailEnd > emailStart) {
-        attendeeEmail = attendeeInfo.substr(emailStart + 1, emailEnd - emailStart - 1);
-    } else {
-        attendeeEmail = attendeeInfo;
+    // Validation 6: a REPLY states a participation status (RFC 5545 Section 3.2.12); a
+    // COUNTER states a time instead, so it needs DTSTART rather than a PARTSTAT.
+    if (method == "REPLY") {
+        bool hasValidPartstat = (ics.find("PARTSTAT=ACCEPTED") != string::npos ||
+                                 ics.find("PARTSTAT=DECLINED") != string::npos ||
+                                 ics.find("PARTSTAT=TENTATIVE") != string::npos);
+        if (!hasValidPartstat) {
+            throw SyncException("invalid-ics",
+                "ATTENDEE must have valid PARTSTAT parameter (ACCEPTED, DECLINED, or TENTATIVE)", false);
+        }
+    } else if (method == "COUNTER" && event->DtStart.IsEmpty()) {
+        throw SyncException("invalid-ics",
+            "ICS COUNTER must contain the proposed DTSTART", false);
     }
+
+    // Exchange tells the organizer of an answer made on the user's copy, so a REPLY emailed beside
+    // it would be a second answer.
+    if (method == "REPLY" && account->syncsCalendarsViaGraph() &&
+        MicrosoftCalendarWorker(account).answerEvent(ics, icsRSVPStatus)) {
+        return;
+    }
+
+    // The ICalendar library returns attendee as "Name <email>" or just "email"
+    auto emailOf = [](const string & attendeeInfo) {
+        size_t emailStart = attendeeInfo.find('<');
+        size_t emailEnd = attendeeInfo.find('>');
+        if (emailStart != string::npos && emailEnd != string::npos && emailEnd > emailStart) {
+            return attendeeInfo.substr(emailStart + 1, emailEnd - emailStart - 1);
+        }
+        return attendeeInfo;
+    };
+    auto lowercased = [](string value) {
+        transform(value.begin(), value.end(), value.begin(),
+                  [](unsigned char c) { return (char)tolower(c); });
+        return value;
+    };
 
     // Validation 7: Verify From address matches ATTENDEE email (RFC 6047 requirement)
-    // Mismatches may cause the RSVP to be rejected by the organizer's calendar
+    // Mismatches may cause the RSVP to be rejected by the organizer's calendar. A REPLY has
+    // one ATTENDEE, the sender. A COUNTER may carry the whole guest list, so the sender is
+    // whichever entry matches the account; the first entry is only the fallback that makes
+    // the mismatch below visible.
     string fromEmail = account->emailAddress();
-    string lowerFromEmail = fromEmail;
-    string lowerAttendeeEmail = attendeeEmail;
-    transform(lowerFromEmail.begin(), lowerFromEmail.end(), lowerFromEmail.begin(), ::tolower);
-    transform(lowerAttendeeEmail.begin(), lowerAttendeeEmail.end(), lowerAttendeeEmail.begin(), ::tolower);
+    string lowerFromEmail = lowercased(fromEmail);
+    string attendeeEmail = emailOf(event->Attendees.front());
+    for (auto & attendee : event->Attendees) {
+        if (lowercased(emailOf(attendee)) == lowerFromEmail) {
+            attendeeEmail = emailOf(attendee);
+            break;
+        }
+    }
+    string lowerAttendeeEmail = lowercased(attendeeEmail);
 
     if (lowerFromEmail != lowerAttendeeEmail) {
         // Warn but don't fail - email aliases and forwarding may cause legitimate mismatches
@@ -2248,7 +3693,21 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
 
     // Generate human-readable text based on RSVP status (per RFC 6047 recommendation)
     string humanReadableText;
-    if (icsRSVPStatus == "ACCEPTED") {
+    if (method == "COUNTER") {
+        humanReadableText = fromEmail + " proposed a new time for: " + eventSummary;
+        string current = currentSlotOfCountered(store, account->id(), event);
+        if (!current.empty()) {
+            humanReadableText += "\r\n\r\nCurrently: " + current;
+        }
+        humanReadableText += (current.empty() ? "\r\n\r\n" : "\r\n") +
+            string("Proposed: ") + readableSlot(event);
+        if (task->data().count("comment")) {
+            string comment = task->data()["comment"].get<string>();
+            if (!comment.empty()) {
+                humanReadableText += "\r\n\r\n" + comment;
+            }
+        }
+    } else if (icsRSVPStatus == "ACCEPTED") {
         humanReadableText = fromEmail + " has accepted the invitation to: " + eventSummary;
     } else if (icsRSVPStatus == "DECLINED") {
         humanReadableText = fromEmail + " has declined the invitation to: " + eventSummary;
@@ -2259,11 +3718,7 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
     }
 
     // Generate a unique boundary for multipart message
-    string boundary = "----=_Mailspring_RSVP_" + to_string(time(0)) + "_" + to_string(rand());
-
-    // Base64 encode the ICS data (RFC 6047 recommends base64 for maximum compatibility)
-    Data * icsData = AS_MCSTR(ics)->dataUsingEncoding("utf-8");
-    String * icsBase64 = icsData->base64String();
+    string boundary = "----=_Mailspring_" + method + "_" + to_string(time(0)) + "_" + to_string(rand());
 
     // Build MIME headers
     MessageBuilder builder;
@@ -2284,18 +3739,20 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
     stringstream mimeBody;
     mimeBody << "--" << boundary << "\r\n";
     mimeBody << "Content-Type: text/plain; charset=UTF-8\r\n";
-    mimeBody << "Content-Transfer-Encoding: 7bit\r\n";
+    // The summary and note are UTF-8; 8-bit bytes under 7bit break RFC 2045 section 6.2 and may
+    // be refused by a relay without 8BITMIME (RFC 6152).
+    mimeBody << "Content-Transfer-Encoding: base64\r\n";
     mimeBody << "\r\n";
-    mimeBody << humanReadableText << "\r\n";
-    mimeBody << "\r\n";
+    mimeBody << base64PartBody(AS_MCSTR(humanReadableText));
     mimeBody << "--" << boundary << "\r\n";
-    // Critical: Content-Type MUST include method=REPLY parameter (RFC 6047 Section 2.4)
-    mimeBody << "Content-Type: text/calendar; method=REPLY; charset=UTF-8\r\n";
+    // Critical: Content-Type MUST include the method parameter (RFC 6047 Section 2.4), and
+    // it MUST agree with the METHOD inside the ICS or receiving calendars discard it.
+    mimeBody << "Content-Type: text/calendar; method=" << method << "; charset=UTF-8\r\n";
     mimeBody << "Content-Transfer-Encoding: base64\r\n";
     // Use inline disposition, not attachment (RFC 6047 Section 2.4)
     mimeBody << "Content-Disposition: inline; filename=\"invite.ics\"\r\n";
     mimeBody << "\r\n";
-    mimeBody << icsBase64->UTF8Characters() << "\r\n";
+    mimeBody << base64PartBody(AS_MCSTR(ics));
     mimeBody << "--" << boundary << "--\r\n";
 
     // Build the complete message by getting headers and appending our body
@@ -2325,10 +3782,11 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        // Skip Content-Type and Content-Transfer-Encoding headers (we'll add our own)
+        // Skip the MIME headers we write below for the multipart body
         string lowerLine = line;
         transform(lowerLine.begin(), lowerLine.end(), lowerLine.begin(), ::tolower);
-        if (lowerLine.find("content-type:") == 0 || lowerLine.find("content-transfer-encoding:") == 0) {
+        if (lowerLine.find("content-type:") == 0 || lowerLine.find("content-transfer-encoding:") == 0 ||
+            lowerLine.find("mime-version:") == 0) {
             continue;
         }
         newHeaders += line + "\r\n";
@@ -2344,22 +3802,35 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
     Data * messageData = Data::dataWithBytes(messageStr.c_str(), (unsigned int)messageStr.length());
 
     // =========================================================================
-    // Send the RSVP via SMTP
+    // Send the RSVP through Microsoft Graph or SMTP
     // =========================================================================
+
+    logger->info("-- Sending RFC 6047-compliant {} to organizer {}",
+                 method == "REPLY" ? method + " (" + icsRSVPStatus + ")" : method, organizer);
+
+    if (account->sendsViaGraph()) {
+        // Nothing APPENDs a copy of an RSVP, so Exchange keeps its own in Sent Items, as it does
+        // for an answer sent through /accept.
+        _sendMIMEViaGraph(account, messageData, me, Array::array(), {}, false);
+        logger->info("-- {} sent successfully", method);
+        return;
+    }
 
     SMTPSession smtp;
     SMTPProgress sprogress;
     MailUtils::configureSessionForAccount(smtp, account);
-
-    logger->info("-- Sending RFC 6047-compliant RSVP ({}) to organizer {}", icsRSVPStatus, organizer);
     smtp.sendMessage(messageData, &sprogress, &err);
 
     if (err != ErrorNone) {
         int e = smtp.lastLibetpanError();
         string es = LibEtPanCodeToTypeMap.count(e) ? LibEtPanCodeToTypeMap[e] : to_string(e);
         logger->info("-X An SMTP error occurred: {} LibEtPan code: {}", ErrorCodeToTypeMap[err], es);
+        string advice = MailUtils::tlsFailureAdvice(err, smtp);
+        if (advice != "") {
+            logger->error("-X {}", advice);
+        }
         throw SyncException("send-failed", ErrorCodeToTypeMap[err], false);
     }
 
-    logger->info("-- RSVP sent successfully");
+    logger->info("-- {} sent successfully", method);
 }

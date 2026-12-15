@@ -17,6 +17,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <optional>
+#include <thread>
 
 #if defined(_MSC_VER)
 #include <direct.h>
@@ -84,19 +87,91 @@ MailProcessor::MailProcessor(shared_ptr<Account> account, MailStore * store) :
 
 }
 
+// Detected from the X-GM-EXT-1 capability rather than the account's provider, which is
+// "imap" for a Gmail account added with generic IMAP settings.
+void MailProcessor::setIsGmail(bool isGmail) {
+    _isGmail = isGmail;
+}
+
+namespace {
+
+// The copy of `messageId` at (folder, UID), if one is recorded.
+optional<Placement> placementAt(MailStore * store, const string & messageId, const string & folderId, uint32_t uid) {
+    for (auto & p : store->placementsForMessage(messageId)) {
+        if (p.folderId == folderId && p.remoteUID == uid) {
+            return p;
+        }
+    }
+    return nullopt;
+}
+
+MessageAttributes attributesOfPlacement(const Placement & p) {
+    MessageAttributes attrs{p.remoteUID, p.unread, p.starred, p.draft, {}};
+    for (auto & l : p.labels) {
+        attrs.labels.push_back(l.get<string>());
+    }
+    return attrs;
+}
+
+bool placementIsCurrent(const optional<Placement> & p, const MessageAttributes & reported) {
+    return p && MessageAttributesMatch(attributesOfPlacement(*p), reported);
+}
+
+/*
+ The thread's indexed body text with one message's text added, unless it is already there.
+ A message's body is fetched again after the cache purge (SyncWorker::cleanMessageCache), on
+ a need-bodies request, and by both workers when they race for new mail, so adding text
+ must be idempotent. Text indexed at SEARCH_BODY_LEGACY_LENGTH is extended in place.
+ */
+string threadSearchBodyWithText(const string & indexed, String * text) {
+    string chunk = text->substringToIndex(SEARCH_BODY_MAX_LENGTH)->UTF8Characters();
+    if (indexed.find(chunk) != string::npos) {
+        return indexed;
+    }
+    if (text->length() > SEARCH_BODY_LEGACY_LENGTH) {
+        string legacy = text->substringToIndex(SEARCH_BODY_LEGACY_LENGTH)->UTF8Characters();
+        size_t at = indexed.find(legacy);
+        if (at != string::npos) {
+            return string(indexed).replace(at, legacy.size(), chunk);
+        }
+    }
+    return indexed + " " + chunk;
+}
+
+} // namespace
+
+/*
+ Ingests one copy of a message reported by a folder scan. Message ids are a hash of the
+ headers, so a message already known from another folder or UID is found by id and the
+ copy recorded as a placement on it. The lookup and placement comparison come first so an
+ unchanged copy - most of every scan - does not open a transaction; updateMessage makes the
+ decision again inside one. The insert can still hit a constraint error (SQLite 19) when
+ the other worker ingested the same message a moment ago, or the two race on one
+ (folder, UID) of the MessageFolder unique index.
+ */
 shared_ptr<Message> MailProcessor::insertFallbackToUpdateMessage(IMAPMessage * mMsg, Folder & folder, time_t syncDataTimestamp) {
+    string id = MailUtils::idForMessage(folder.accountId(), folder.path(), mMsg);
+    auto localMessage = store->find<Message>(Query().equal("id", id));
+    if (localMessage != nullptr) {
+        auto existing = placementAt(store, id, folder.id(), mMsg->uid());
+        if (placementIsCurrent(existing, MessageAttributesForMessage(mMsg))) {
+            return localMessage;
+        }
+        localMessage = updateMessage(id, mMsg, folder, syncDataTimestamp);
+        if (localMessage != nullptr) {
+            return localMessage;
+        }
+    }
     try {
         return insertMessage(mMsg, folder, syncDataTimestamp);
     } catch (const SQLite::Exception & ex) {
         if (ex.getErrorCode() != 19) { // constraint failed
             throw;
         }
-        Query q = Query().equal("id", MailUtils::idForMessage(folder.accountId(), folder.path(), mMsg));
-        auto localMessage = store->find<Message>(q);
+        localMessage = updateMessage(id, mMsg, folder, syncDataTimestamp);
         if (localMessage.get() == nullptr) {
             throw;
         }
-        updateMessage(localMessage.get(), mMsg, folder, syncDataTimestamp);
         return localMessage;
     }
 }
@@ -149,12 +224,17 @@ shared_ptr<Message> MailProcessor::insertMessage(IMAPMessage * mMsg, Folder & fo
         
         msg->setThreadId(thread->id());
 
+        // Written before the Message row and rebuilt now rather than on save, because the
+        // thread diff below runs before the save; an id collision on the insert rolls the
+        // row back with the transaction.
+        string displaced = store->upsertPlacement(*msg, folder, mMsg->uid(), MessageAttributesForMessage(mMsg));
+        store->refreshMessageFromPlacements(*msg);
+
         // Apply the new message's attributes to the thread (folder/label refcounts,
         // unread/starred counters, timestamps) BEFORE saving the thread. This avoids
         // Message::afterSave re-loading and re-saving the thread a second time.
-        auto allLabels = store->allLabelsCache(msg->accountId());
         MessageSnapshot empty = MessageEmptySnapshot;
-        thread->applyMessageAttributeChanges(empty, msg.get(), allLabels);
+        thread->applyMessageAttributeChanges(empty, msg.get(), store);
         msg->captureSnapshot();
         msg->_skipThreadUpdatesAfterSave = true;
 
@@ -167,120 +247,109 @@ shared_ptr<Message> MailProcessor::insertMessage(IMAPMessage * mMsg, Folder & fo
         // Make the thread accessible by all of the message references
         upsertThreadReferences(thread->id(), thread->accountId(), msg->headerMessageId(), references);
 
+        saveDisplacedMessage(displaced);
+
         transaction.commit();
     }
 
-    upsertContacts(msg.get());
+    upsertContacts(store, msg.get());
 
     return msg;
 }
 
-void MailProcessor::updateMessage(Message * local, IMAPMessage * remote, Folder & folder, time_t syncDataTimestamp)
+/*
+ Records the copy at (folder, uid) on a message that already exists and returns the message
+ as saved, or nullptr if it no longer exists. The message and its placements are read after
+ BEGIN IMMEDIATE: both workers can process the same server change at once, and a copy loaded
+ before the other worker committed would apply that change's thread delta a second time and
+ write its stale JSON over the other worker's. Only the placement at (folder, uid) is compared
+ against what the server reported.
+
+ The `syncedAt` guard is message-level: while a task the user queued is in flight, its local
+ phase has already written the copies' new flags or marked them for a move, and a scan of
+ those copies must not revert that. It only protects copies already recorded. A copy the
+ message has nowhere yet is recorded with the server's flags even under the lock: another
+ client may have moved the message's only copy, and skipping the new one would leave the
+ message an orphan for the sweep. The lock is left in place for the task to release.
+ */
+shared_ptr<Message> MailProcessor::updateMessage(const string & messageId, IMAPMessage * remote, Folder & folder, time_t syncDataTimestamp)
 {
-    if (local->syncedAt() > syncDataTimestamp) {
-        logger->warn("Ignoring changes to {}, local data is newer {} < {}", local->subject(), syncDataTimestamp, local->syncedAt());
-        return;
-    }
-    
     auto updated = MessageAttributesForMessage(remote);
-    auto jlabels = json(updated.labels);
 
-    // Priority folder check: prevent lower-priority folders from claiming messages
-    // that already belong to higher-priority folders. This fixes "flickering" on
-    // iCloud where the same message genuinely exists in multiple folders simultaneously.
-    //
-    // On standard IMAP servers (FastMail, etc.), messages MOVE between folders
-    // (DELETE from source + APPEND to destination). The "latest folder wins" behavior
-    // is correct for these servers. The priority check is only needed for iCloud's
-    // non-standard behavior where the same message appears in multiple folders at once.
-    string currentFolderId = local->remoteFolderId();
-    bool isICloud = account->isICloud();
+    // Every return commits: a rollback would also drop the store's cached statements.
+    MailStoreTransaction transaction{store, "updateMessage"};
 
-    if (isICloud && folder.id() != currentFolderId && !currentFolderId.empty()) {
-        bool isUnlinked = local->remoteUID() > UINT32_MAX - 5;
+    auto local = store->find<Message>(Query().equal("id", messageId));
+    if (local == nullptr) {
+        transaction.commit();
+        return nullptr;
+    }
+    auto p = placementAt(store, messageId, folder.id(), updated.uid);
+    if (placementIsCurrent(p, updated)) {
+        transaction.commit();
+        return local;
+    }
+    bool locked = local->syncedAt() > syncDataTimestamp;
+    if (p && locked) {
+        logger->warn("Ignoring changes to {}, local data is newer {} < {}", local->subject(), syncDataTimestamp, local->syncedAt());
+        transaction.commit();
+        return local;
+    }
+    if (p) {
+        auto existing = attributesOfPlacement(*p);
+        logger->info("- Updating message {} in {}", local->id(), folder.path());
+        if (updated.unread != existing.unread) {
+            logger->info("-- Unread ({} to {})", existing.unread, updated.unread);
+        }
+        if (updated.starred != existing.starred) {
+            logger->info("-- Starred ({} to {})", existing.starred, updated.starred);
+        }
+        if (updated.draft != existing.draft) {
+            logger->info("-- Draft ({} to {})", existing.draft, updated.draft);
+        }
+        if (updated.labels != existing.labels) {
+            logger->info("-- XGMLabels ({} to {})", json(existing.labels).dump(), json(updated.labels).dump());
+        }
+    } else {
+        logger->info("- Message {} has a copy in {} (UID {})", local->id(), folder.path(), updated.uid);
+    }
 
-        if (isUnlinked) {
-            // Message was unlinked (deleted from current folder) - allow reclaim
-            logger->info("- Message {} was unlinked, allowing reclaim by folder {}",
-                        local->id(), folder.path());
-        } else {
-            // Compare folder priorities to determine if update is allowed
-            json currentRemoteFolder = local->remoteFolder();
-            string currentRole = "";
-            if (currentRemoteFolder.contains("role") && currentRemoteFolder["role"].is_string()) {
-                currentRole = currentRemoteFolder["role"].get<string>();
-            }
+    json before = local->toJSON();
+    string displaced = store->upsertPlacement(*local, folder, updated.uid, updated);
 
-            int newPriority = MailUtils::priorityForFolderRole(folder.role());
-            int currentPriority = MailUtils::priorityForFolderRole(currentRole);
-
-            if (newPriority < currentPriority) {
-                // New folder has higher priority (lower number) - allow upgrade
-                logger->info("- Message {} upgrading from {} ({}) to {} ({})",
-                            local->id(), currentFolderId, currentRole, folder.id(), folder.role());
-            } else {
-                // Current folder has equal or higher priority - block folder change
-                logger->info("- Message {} staying in {} (priority {}), ignoring folder {} (priority {})",
-                            local->id(), currentFolderId, currentPriority, folder.id(), newPriority);
-                return;
-            }
+    if (_isGmail) {
+        string role = folder.role();
+        if (role == "all" || role == "spam" || role == "trash") {
+            store->removePlacementsOutsideFolder(*local, folder.id());
         }
     }
 
-    bool noChanges = true;
-    if (updated.unread != local->isUnread()) {
-        if (noChanges) logger->info("- Updating message {}", local->id());
-        logger->info("-- Unread ({} to {})", local->isUnread(), updated.unread);
-        noChanges = false;
-    }
-    if (updated.starred != local->isStarred()) {
-        if (noChanges) logger->info("- Updating message {}", local->id());
-        logger->info("-- Starred ({} to {})", local->isStarred(), updated.starred);
-        noChanges = false;
-    }
-    if (updated.draft != local->isDraft()) {
-        if (noChanges) logger->info("- Updating message {}", local->id());
-        logger->info("-- Starred ({} to {})", local->isDraft(), updated.draft);
-        noChanges = false;
-    }
-    if (updated.uid != local->remoteUID()) {
-        if (noChanges) logger->info("- Updating message {}", local->id());
-        logger->info("-- UID ({} to {})", local->remoteUID(), updated.uid);
-        noChanges = false;
-    }
-    if (folder.id() != local->remoteFolderId()) {
-        if (noChanges) logger->info("- Updating message {}", local->id());
-        logger->info("-- FolderID ({} to {})", local->remoteFolderId(), folder.id());
-        noChanges = false;
-    }
-    if (jlabels != local->remoteXGMLabels()) {
-        if (noChanges) logger->info("- Updating message {}", local->id());
-        logger->info("-- XGMLabels ({} to {})", local->remoteXGMLabels().dump(), jlabels.dump());
-        noChanges = false;
+    // Only a change the client can see is worth a persist delta and a thread update; a
+    // second copy's flags or a UIDVALIDITY relink may have changed the row alone.
+    store->refreshMessageFromPlacements(*local);
+    if (local->toJSON() != before) {
+        logger->info("-- Folders now {}", local->folders().dump());
+        if (!locked) {
+            local->setSyncedAt(syncDataTimestamp);
+        }
+        store->save(local.get());
     }
 
-    if (noChanges) {
+    saveDisplacedMessage(displaced);
+
+    transaction.commit();
+    return local;
+}
+
+// A (folder, UID) row taken over from another message leaves that message's snapshot
+// listing a copy it no longer has. Losing its last row makes it an orphan like any other
+// vanished copy, swept at the end of the pass unless another folder turns it up.
+void MailProcessor::saveDisplacedMessage(const string & messageId) {
+    if (messageId.empty()) {
         return;
     }
-
-    {
-        MailStoreTransaction transaction{store, "updateMessage"};
-    
-        local->setUnread(updated.unread);
-        local->setStarred(updated.starred);
-        local->setDraft(updated.draft);
-        local->setRemoteUID(updated.uid);
-        local->setRemoteFolder(&folder);
-        local->setSyncedAt(syncDataTimestamp);
-        local->setClientFolder(&folder);
-        local->setRemoteXGMLabels(jlabels);
-        
-        // Save the message - this will automatically find and update the counters
-        // on the thread we just created. Kind of a shame to find it twice but oh well.
-        store->save(local);
-
-        transaction.commit();
-    }
+    logger->warn("- Message {} lost a placement to another message at the same UID", messageId);
+    refreshMessagesInOpenTransaction({messageId}, UnplacedMessages::KeepAsOrphan);
 }
 
 namespace {
@@ -415,6 +484,17 @@ void MailProcessor::retrievedMessageBody(Message * message, MessageParser * pars
     // enter transaction
     {
         MailStoreTransaction transaction{store, "retrievedMessageBody"};
+
+        // The caller's object predates the body fetch - up to 30 fetches, on the other
+        // worker's schedule - and the message's placements or flags may have changed since.
+        // Saving it would write that stale folders snapshot and unread state over the row,
+        // and no scan repairs the snapshot: scans compare MessageFolder against the server.
+        auto fresh = store->find<Message>(Query().equal("id", message->id()));
+        if (fresh == nullptr) {
+            logger->info("Message {} was removed while its body was fetched, discarding the body.", message->id());
+            return;
+        }
+        message = fresh.get();
         
         // write body to the MessageBodies table
         SQLite::Statement insert(store->db(), "REPLACE INTO MessageBody (id, value, fetchedAt) VALUES (?, ?, datetime('now'))");
@@ -445,6 +525,7 @@ void MailProcessor::retrievedMessageBody(Message * message, MessageParser * pars
         message->setSnippet(text->substringToIndex(400)->UTF8Characters());
         message->setPlaintext(bodyIsPlaintext);
         message->setBodyForDispatch(bodyRepresentation);
+        message->markBodyStored();
         message->setFiles(files);
 
         // extract additional headers from the full message that weren't available
@@ -492,8 +573,7 @@ void MailProcessor::retrievedMessageBody(Message * message, MessageParser * pars
 
 
 bool MailProcessor::retrievedFileData(File * file, Data * data) {
-    string root = MailUtils::getEnvUTF8("CONFIG_DIR_PATH") + FS_PATH_SEP + "files";
-    string path = MailUtils::pathForFile(root, file, true);
+    string path = MailUtils::pathForFile(MailUtils::filesRootPath(), file, true);
 #ifdef _MSC_VER
     wstring_convert<codecvt_utf8<wchar_t>, wchar_t> convert;
     return (data->writeToFile(AS_WIDE_MCSTR(convert.from_bytes(path))) == ErrorNone);
@@ -502,87 +582,164 @@ bool MailProcessor::retrievedFileData(File * file, Data * data) {
 #endif
 }
 
-void MailProcessor::unlinkMessagesMatchingQuery(Query & query, int phase)
+void MailProcessor::deleteVanishedPlacements(Folder & folder, const vector<uint32_t> & uids)
 {
-    // Note: This method may be called with a Query() returning the entire folder
-    // in case of UIDInvalidity. Loading + saving is super inefficient in this rare case,
-    // but the field is currently both in the JSON and in a separate column. In the future
-    // we may want to make the column the sole source of truth, but it looks like a
-    // complicated change because _data is used for cloning models, etc and inflation
-    // is very abstracted.
-    
-    logger->info("Unlinking messages {} no longer present in remote range.", query.getSQL());
-    
+    logger->info("Deleting {} UIDs no longer present in {}.", uids.size(), folder.path());
+    vector<string> affected;
     {
-        MailStoreTransaction transaction{store, "unlinkMessagesMatchingQuery"};
-
-        auto deletedMsgs = store->findAll<Message>(query);
-        bool logSubjects = deletedMsgs.size() < 20;
-
-        logger->info("-- {} matches.", deletedMsgs.size());
-
-        for (const auto msg : deletedMsgs) {
-            if (msg->remoteUID() > UINT32_MAX - 5) {
-                // we unlinked this message in a previous cycle and it will be deleted momentarily.
-                continue;
-            }
-
-            // don't spam the logs when a zillion messages are being deleted
-            if (logSubjects) {
-                logger->info("-- Unlinking \"{}\" ({})", msg->subject(), msg->id());
-            }
-            // Only remoteUID is changing, which doesn't affect thread counters
-            // (not in MessageSnapshot). Skip the expensive afterSave thread update.
-            msg->_skipThreadUpdatesAfterSave = true;
-            msg->setRemoteUID(UINT32_MAX - phase);
-            store->save(msg.get());
-        }
-
-        // we know we don't need to emit this change because the client can't see the remoteUID,
-        // the only change that we make here.
-        store->unsafeEraseTransactionDeltas();
+        MailStoreTransaction transaction{store, "deleteVanishedPlacements"};
+        affected = store->deleteVanishedPlacements(folder, uids);
         transaction.commit();
+    }
+    refreshMessages(affected, UnplacedMessages::KeepAsOrphan, "deleteVanishedPlacements");
+}
+
+void MailProcessor::deleteVanishedPlacements(Folder & folder, Query & uidQuery)
+{
+    logger->info("Deleting UIDs matching {} no longer present in {}.", uidQuery.getSQL(), folder.path());
+    vector<string> affected;
+    {
+        MailStoreTransaction transaction{store, "deleteVanishedPlacements"};
+        affected = store->deleteVanishedPlacements(folder, uidQuery);
+        transaction.commit();
+    }
+    refreshMessages(affected, UnplacedMessages::KeepAsOrphan, "deleteVanishedPlacements");
+}
+
+void MailProcessor::deleteUnassignedPlacements(Folder & folder)
+{
+    vector<string> affected;
+    {
+        MailStoreTransaction transaction{store, "deleteUnassignedPlacements"};
+        affected = store->deleteUnassignedPlacements(folder);
+        transaction.commit();
+    }
+    if (affected.size() > 0) {
+        logger->info("Deleted {} copies in {} the UIDVALIDITY rebuild did not find.", affected.size(), folder.path());
+    }
+    refreshMessages(affected, UnplacedMessages::KeepAsOrphan, "deleteUnassignedPlacements");
+}
+
+/*
+ Catches each message's snapshot up with its rows, in transactions of 100 so a mass change
+ does not hold the database for the whole batch. `inTransaction`, when given, runs first in
+ each chunk's transaction and returns the ids to refresh: it is where a caller deletes the
+ rows or re-checks a condition under the lock, so the change and the snapshots commit
+ together. `pause` gives the client time to keep up with a mass deletion.
+ */
+void MailProcessor::refreshMessages(const vector<string> & messageIds, UnplacedMessages unplaced, const string & transactionName,
+                                    const RefreshChunkStep & inTransaction, std::chrono::milliseconds pause)
+{
+    if (messageIds.empty()) {
+        return;
+    }
+    bool logSubjects = messageIds.size() < 20;
+    vector<string> ids = messageIds;
+    for (auto chunk : MailUtils::chunksOfVector(ids, 100)) {
+        int removed = 0;
+        size_t refreshed = 0;
+        {
+            MailStoreTransaction transaction{store, transactionName};
+            vector<string> refresh = inTransaction ? inTransaction(chunk) : chunk;
+            refreshed = refresh.size();
+            removed = refreshMessagesInOpenTransaction(refresh, unplaced, logSubjects);
+            transaction.commit();
+        }
+        if (unplaced == UnplacedMessages::Remove) {
+            logger->info("-- Deleted {} local messages, {} kept copies elsewhere", removed, refreshed - removed);
+        }
+        if (pause.count() > 0) {
+            std::this_thread::sleep_for(pause);
+        }
     }
 }
 
-void MailProcessor::deleteMessagesStillUnlinkedFromPhase(int phase)
+/*
+ The caller owns the transaction so a row change and the messages it affects commit
+ together. A message with no rows is either kept as an orphan (its snapshot empties and
+ refreshMessageFromPlacements records it) or, with UnplacedMessages::Remove, goes through
+ store->remove so Message::afterRemove balances the thread and deletes the body, metadata
+ and orphan record; the check runs inside the transaction so a copy the other worker
+ records meanwhile keeps its message. A message whose snapshot did not change is not saved,
+ so the client gets no persist for a version bump alone. Returns how many were removed.
+ */
+int MailProcessor::refreshMessagesInOpenTransaction(const vector<string> & messageIds, UnplacedMessages unplaced, bool logSubjects)
 {
-    bool more = true;
-    int chunkSize = 100;
-    int iterations = 0;
-    
-    // If the user deletes (and we unlink) a zillion messages, we:
-    //
-    // - Delete 100 per transaction to avoid creating a very long-running transaction
-    //
-    // - Bail after 10 iterations. There's really no harm in deleting messages slowly
-    //   since we've unlinked them and they're not visible in the client. We might
-    //   even discover we want them again after all in a large new folder we're pulling
-    //   down in chunks.
-
-    while (more && iterations < 10) {
-        MailStoreTransaction transaction{store, "deleteMessagesStillUnlinked"};
-        iterations ++;
-
-        auto q = Query().equal("accountId", account->id()).equal("remoteUID", UINT32_MAX - phase).limit(chunkSize);
-        auto messages = store->findAll<Message>(q);
-        if (messages.size() < chunkSize){
-            more = false;
-        }
-        
-        if (messages.size()) {
-            logger->info("-- Removing {} unlinked messages", messages.size());
-        }
-        for (auto const & msg : messages) {
-            if (iterations == 1 && !more) { // only log subjects if <100 total
-                logger->info("-- Removing \"{}\" ({})", msg->subject(), msg->id());
+    int removed = 0;
+    if (messageIds.empty()) {
+        return removed;
+    }
+    vector<string> ids = messageIds;
+    auto messages = store->findAll<Message>(Query().equal("id", ids));
+    for (auto & msg : messages) {
+        json before = msg->toJSON();
+        store->refreshMessageFromPlacements(*msg);
+        if (unplaced == UnplacedMessages::Remove && msg->folders().empty()) {
+            if (logSubjects) {
+                logger->info("-- Removing \"{}\" ({}), no remaining copies", msg->subject(), msg->id());
             }
             store->remove(msg.get());
+            removed++;
+            continue;
         }
-        
-        // send the deltas
-        transaction.commit();
+        if (msg->toJSON() == before) {
+            continue;
+        }
+        if (logSubjects) {
+            logger->info("-- \"{}\" ({}) now in {}", msg->subject(), msg->id(), msg->folders().dump());
+        }
+        store->save(msg.get());
     }
+    return removed;
+}
+
+/*
+ Detaches every copy in a folder that is gone from the server (deleted, or emptied by
+ ExpungeAllInFolder) and catches the messages up chunk by chunk: a message whose only copy
+ was there is removed right away, one with copies elsewhere just loses this folder.
+
+ Deleting all of the folder's rows first and rewriting the messages afterwards would leave
+ a window - minutes wide when a large Trash is emptied with a pause between chunks - in
+ which a quit or a crash strands messages with copies elsewhere whose snapshot still lists
+ the folder: nothing would revisit them.
+ */
+void MailProcessor::detachMessagesFromFolder(string folderId, std::chrono::milliseconds pause)
+{
+    refreshMessages(store->messageIdsWithPlacementsInFolder(folderId), UnplacedMessages::Remove, "detachMessagesFromFolder",
+                    [&](const vector<string> & chunk) {
+                        store->deletePlacementsForFolder(folderId, chunk);
+                        return chunk;
+                    }, pause);
+}
+
+/*
+ End-of-pass sweep. SyncWorker::syncNow picks `before` so that every folder has been
+ scanned in full since a message orphaned before it (except a folder that has gone
+ unscanned for longer than ORPHAN_SWEEP_MAX_WAIT), so a copy that moved elsewhere has
+ already been recorded and cleared its orphan record
+ (MailStore::refreshMessageFromPlacements). What is still listed is removed. `before` is
+ 0 while a folder still in initial sync has never been fully scanned, and earlier than
+ `passStartedAt` when a folder was not covered in full this pass.
+ */
+void MailProcessor::sweepExpiredOrphans(time_t before, time_t passStartedAt)
+{
+    if (before == 0) {
+        logger->info("Orphan sweep skipped: a folder still in initial sync has not been fully scanned since launch.");
+        return;
+    }
+    if (before < passStartedAt) {
+        logger->info("Orphan sweep limited to messages orphaned more than {}s before this pass: a folder was skipped, still in initial sync, or had a fetch truncated.", passStartedAt - before);
+    }
+    vector<string> candidates = store->orphanMessageIdsBefore(account->id(), before);
+    if (candidates.empty()) {
+        return;
+    }
+    logger->info("Sync loop removing {} messages left with no copies.", candidates.size());
+    // The foreground worker can revive and re-orphan a candidate while earlier chunks run,
+    // restarting its grace period, so its record is re-read under the lock.
+    refreshMessages(candidates, UnplacedMessages::Remove, "sweepExpiredOrphans", [&](const vector<string> & chunk) {
+        return store->orphanMessageIdsBefore(account->id(), before, chunk);
+    });
 }
 
 void MailProcessor::appendToThreadSearchContent(Thread * thread, Message * messageToAppendOrNull, String * bodyToAppendOrNull) {
@@ -622,7 +779,7 @@ void MailProcessor::appendToThreadSearchContent(Thread * thread, Message * messa
     }
     
     if (bodyToAppendOrNull != nullptr) {
-        body = body + " " + bodyToAppendOrNull->substringToIndex(5000)->UTF8Characters();
+        body = threadSearchBodyWithText(body, bodyToAppendOrNull);
     }
     
     if (thread->searchRowId()) {
@@ -683,27 +840,43 @@ void MailProcessor::upsertThreadReferences(string threadId, string accountId, st
     }
 }
 
-void MailProcessor::upsertContacts(Message * message) {
-    // As of Mailspring 1.7, we no longer keep around Contacts that you've never
-    // sent email to. We actually never really did anything with these.
-    if (!message->isSentByUser()) {
+/*
+ Counts a message for the found-in-mail contacts in its From, To and Cc, creating the ones
+ not yet in the database. Contacts are whoever the user corresponds with, not only whoever
+ they write to: the composer must complete the address of someone who has only ever written
+ to the user, or been copied beside them, and Contact::countMessage ranks the two kinds.
+ Drafts, mail that is only in spam or trash, and mass mail (more than 25 addresses) count for
+ nothing, and neither does a relay or reply-token address in received mail
+ (MailUtils::isAutomatedSender) or an address contactKeyForEmail refuses.
+ */
+void MailProcessor::upsertContacts(MailStore * store, Message * message) {
+    // A transaction of its own that emits no deltas: the client does not need to be told
+    // about contact changes.
+    MailStoreTransaction transaction{store, "insertMessage:contacts"};
+    countContactsInOpenTransaction(store, message);
+    store->unsafeEraseTransactionDeltas();
+    transaction.commit();
+}
+
+void MailProcessor::countContactsInOpenTransaction(MailStore * store, Message * message) {
+    if (message->isDraft() || !message->inAllMail(store)) {
         return;
     }
-    
+    bool sentByUser = message->isSentByUser(store);
+
+    // Received mail brings relays and reply tokens the user would never write to; what the
+    // user chose to write to counts, as long as contactKeyForEmail accepts it.
     map<string, json> byEmail{};
-    for (auto & c : message->to()) {
-        if (c.count("email")) {
-            byEmail[MailUtils::contactKeyForEmail(c["email"].get<string>())] = c;
-        }
-    }
-    for (auto & c : message->cc()) {
-        if (c.count("email")) {
-            byEmail[MailUtils::contactKeyForEmail(c["email"].get<string>())] = c;
-        }
-    }
-    for (auto & c : message->from()) {
-        if (c.count("email")) {
-            byEmail[MailUtils::contactKeyForEmail(c["email"].get<string>())] = c;
+    for (auto * participants : {&message->to(), &message->cc(), &message->from()}) {
+        for (auto & c : *participants) {
+            if (!c.count("email")) {
+                continue;
+            }
+            const string email = c["email"].get<string>();
+            if (!sentByUser && MailUtils::isAutomatedSender(c.count("name") ? c["name"].get<string>() : "", email)) {
+                continue;
+            }
+            byEmail[MailUtils::contactKeyForEmail(email)] = c;
         }
     }
     
@@ -712,6 +885,14 @@ void MailProcessor::upsertContacts(Message * message) {
         byEmail.erase("");
     }
     
+    // "Mailspring Team" is used in the welcome email sent from the user's own address.
+    // Its name must not become the name of the user's own contact.
+    auto isWelcomeEmailSender = [](json & c) {
+        string name = c.count("name") ? c["name"].get<string>() : "";
+        string email = c.count("email") ? c["email"].get<string>() : "";
+        return name == "Mailspring Team" && email.find("@getmailspring.com") == string::npos;
+    };
+
     vector<string> emails{};
     for (auto const& imap: byEmail) {
         emails.push_back(imap.first);
@@ -721,43 +902,39 @@ void MailProcessor::upsertContacts(Message * message) {
         // I think it's safe to say mass emails shouldn't create contacts.
         return;
     }
+
+    Query query = Query().equal("email", emails).equal("source", CONTACT_SOURCE_MAIL);
+    auto results = store->findAll<Contact>(query);
+
+    for (auto & result : results) {
+        bool changed = result->countMessage(sentByUser);
+        // A later message can supply the name an earlier header lacked.
+        auto header = byEmail.find(result->email());
+        if (result->name() == "" && header != byEmail.end() && !isWelcomeEmailSender(header->second)) {
+            string name = header->second.count("name") ? header->second["name"].get<string>() : "";
+            name = MailUtils::contactNameFromHeader(name, result->email());
+            if (name != "") {
+                result->setName(name);
+                changed = true;
+            }
+        }
+        if (changed) {
+            store->save(result.get());
+        }
+        byEmail.erase(result->email());
+    }
     
-    {
-        // Index contacts for autocomplete. We do this separately in a transaction that does not
-        // emit any deltas, since the client doesn't need to be bothered with contacts changes.
-        MailStoreTransaction transaction{store, "insertMessage:contacts"};
-
-        Query query = Query().equal("email", emails).equal("source", CONTACT_SOURCE_MAIL);
-        auto results = store->findAll<Contact>(query);
-        
-        // update refcounts of existing items if this is a sent message
-        for (auto & result : results) {
-            if (result->refs() < CONTACT_MAX_REFS) {
-                result->incrementRefs();
-                store->save(result.get());
-            }
-            byEmail.erase(result->email());
+    // insert remaining items (contacts not yet in the database)
+    for (auto & result : byEmail) {
+        if (isWelcomeEmailSender(result.second)) {
+            continue;
         }
-        
-        // insert remaining items (contacts not yet in the database)
-        for (auto & result : byEmail) {
-            string name = result.second.count("name") ? result.second["name"].get<string>() : "";
-            string email = result.second.count("email") ? result.second["email"].get<string>() : "";
+        string name = result.second.count("name") ? result.second["name"].get<string>() : "";
+        string email = result.second.count("email") ? result.second["email"].get<string>() : "";
 
-            // "Mailspring Team" is used in the welcome email sent from the user's own address.
-            // Skip creating the contact to avoid saving the wrong display name.
-            if (name == "Mailspring Team" && email.find("@getmailspring.com") == string::npos) {
-                continue;
-            }
-
-            auto c = make_shared<Contact>(result.first, message->accountId(), result.first, 0, CONTACT_SOURCE_MAIL);
-            c->setName(name);
-            c->incrementRefs();
-            store->save(c.get());
-        }
-        
-        store->unsafeEraseTransactionDeltas();
-        transaction.commit();
+        auto c = make_shared<Contact>(result.first, message->accountId(), result.first, 0, CONTACT_SOURCE_MAIL);
+        c->setName(MailUtils::contactNameFromHeader(name, email));
+        c->countMessage(sentByUser);
+        store->save(c.get());
     }
 }
-

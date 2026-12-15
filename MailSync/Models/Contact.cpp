@@ -51,6 +51,7 @@ string Contact::name() {
 }
 
 void Contact::setName(string name) {
+    if (_data["name"] != name) _searchContentChanged = true;
     _data["name"] = name;
 }
 
@@ -67,6 +68,7 @@ string Contact::email() {
 }
 
 void Contact::setEmail(string email) {
+    if (_data["email"] != email) _searchContentChanged = true;
     _data["email"] = email;
 }
 
@@ -140,8 +142,16 @@ int Contact::refs() {
     return _data["refs"].get<int>();
 }
 
-void Contact::incrementRefs() {
-    _data["refs"] = refs() + 1;
+bool Contact::countMessage(bool sentByUser) {
+    int before = refs();
+    int after = before;
+    if (sentByUser) {
+        after = min(before + CONTACT_SENT_REF_WEIGHT, CONTACT_MAX_REFS);
+    } else if (before % CONTACT_SENT_REF_WEIGHT < CONTACT_SENT_REF_WEIGHT - 1) {
+        after = min(before + 1, CONTACT_MAX_REFS);
+    }
+    _data["refs"] = after;
+    return after != before;
 }
 
 void Contact::mutateCardInInfo(function<void(shared_ptr<VCard>)> yieldBlock) {
@@ -174,23 +184,20 @@ void Contact::bindToQuery(SQLite::Statement * query) {
 void Contact::afterSave(MailStore * store) {
     MailModel::afterSave(store);
 
-    if (version() == 1) {
-        SQLite::Statement insert(store->db(), "INSERT INTO ContactSearch (content_id, content) VALUES (?, ?)");
-        insert.bind(1, id());
-        insert.bind(2, searchContent());
-        insert.exec();
-    } else if (source() != CONTACT_SOURCE_MAIL) {
-        SQLite::Statement update(store->db(), "UPDATE ContactSearch SET content = ? WHERE content_id = ?");
-        update.bind(1, searchContent());
-        update.bind(2, id());
-        update.exec();
+    if (version() == 1 || source() != CONTACT_SOURCE_MAIL || _searchContentChanged) {
+        SQLite::Statement upsert(store->db(), "INSERT OR REPLACE INTO ContactSearch (rowid, content_id, content) VALUES (?, ?, ?)");
+        upsert.bind(1, MailUtils::searchRowIdForId(id()));
+        upsert.bind(2, id());
+        upsert.bind(3, searchContent());
+        upsert.exec();
     }
+    _searchContentChanged = false;
 }
 
 void Contact::afterRemove(MailStore * store) {
     MailModel::afterRemove(store);
-    
-    SQLite::Statement update(store->db(), "DELETE FROM ContactSearch WHERE content_id = ?");
-    update.bind(1, id());
+
+    SQLite::Statement update(store->db(), "DELETE FROM ContactSearch WHERE rowid = ?");
+    update.bind(1, MailUtils::searchRowIdForId(id()));
     update.exec();
 }

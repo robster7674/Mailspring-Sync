@@ -5,14 +5,12 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
-  create:
-    tags:
-      - '*'
 
 env:
   VCPKG_DEFAULT_TRIPLET: x86-windows
   VCPKG_DEFAULT_HOST_TRIPLET: x86-windows
-  # Use overlay port for cyrus-sasl without krb5 (krb5 doesn't support x86-windows)
+  # Overlay ports: cyrus-sasl without krb5 (krb5 doesn't support x86-windows), and lmdb
+  # fetched from GitHub rather than git.openldap.org, which rate-limits CI downloads.
   VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/vcpkg-overlay-ports
 
 jobs:
@@ -21,10 +19,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
 
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
@@ -38,13 +36,17 @@ jobs:
       - name: Enable vcpkg MSBuild integration
         run: vcpkg integrate install
 
-      # Cache packages installed by MSBuild's vcpkg manifest mode
-      # MSBuild with VcpkgEnableManifest=true installs to vcpkg_installed/ next to vcpkg.json
-      - name: Restore vcpkg packages cache
-        uses: actions/cache@v4
+      # Cache vcpkg's binary packages (one zip per package, named by its ABI hash), not
+      # vcpkg_installed: vcpkg discards a restored vcpkg_installed wholesale once any ABI input
+      # changes, such as the compiler or CMake in a runner image update, and actions/cache
+      # never replaces an existing key. The key is saved again whenever the set of zips changes.
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
         with:
-          path: vcpkg_installed
-          key: vcpkg-msbuild-x86-windows-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlay-ports/**') }}
+          path: vcpkg-binary-cache
+          key: vcpkg-bin-x86-windows-${{ github.run_id }}
+          restore-keys: vcpkg-bin-x86-windows-
 
       - name: Set commit hash
         shell: pwsh
@@ -62,10 +64,49 @@ jobs:
 
       - name: Build with MSBuild
         shell: cmd
+        env:
+          VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}\vcpkg-binary-cache,readwrite'
         run: |
+          if not exist vcpkg-binary-cache mkdir vcpkg-binary-cache
           cd Windows
           REM VcpkgEnableManifest=true tells MSBuild to install packages from vcpkg.json to vcpkg_installed/
           msbuild.exe mailsync.sln /property:Configuration=Release;Platform=Win32 /p:VcpkgEnableManifest=true
+
+      # Drop zips for ABIs this build no longer uses, so the cache doesn't grow with every
+      # runner image update. A package's ABI hash is the SHA-256 of its vcpkg_abi_info.txt;
+      # if any installed package's zip isn't found that way, nothing is deleted.
+      - name: Prune vcpkg binary cache
+        shell: pwsh
+        run: |
+          $abis = @(Get-ChildItem vcpkg_installed -Recurse -Filter vcpkg_abi_info.txt |
+            ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash })
+          $zips = @(Get-ChildItem vcpkg-binary-cache -Recurse -Filter *.zip)
+          $used = @($zips | Where-Object { $abis -contains $_.BaseName })
+          if ($abis.Count -eq 0 -or $used.Count -ne $abis.Count) {
+            Write-Host "Not pruning: found $($used.Count) of $($abis.Count) installed packages in the binary cache"
+            exit 0
+          }
+          $stale = @($zips | Where-Object { $abis -notcontains $_.BaseName })
+          $stale | Remove-Item
+          Write-Host "Kept $($used.Count) packages, removed $($stale.Count) superseded"
+
+      - name: Compute vcpkg binary cache key
+        id: vcpkg-cache-key
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $names = @(Get-ChildItem vcpkg-binary-cache -Recurse -Filter *.zip | ForEach-Object Name | Sort-Object)
+          if ($names.Count -eq 0) { exit 0 }
+          $bytes = [Text.Encoding]::UTF8.GetBytes($names -join "`n")
+          $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).Substring(0, 16).ToLower()
+          "key=vcpkg-bin-x86-windows-$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Save vcpkg binary cache
+        if: ${{ !cancelled() && steps.vcpkg-cache-key.outputs.key != '' && steps.vcpkg-cache-key.outputs.key != steps.vcpkg-cache.outputs.cache-matched-key }}
+        uses: actions/cache/save@v6
+        with:
+          path: vcpkg-binary-cache
+          key: ${{ steps.vcpkg-cache-key.outputs.key }}
 
       - name: Copy build artifacts and dependencies
         shell: pwsh
@@ -170,10 +211,10 @@ jobs:
         run: |
           cd Windows
           REM SASL plugin DLLs (saslPLAIN.dll, etc.) are now in dist alongside other DLLs
-          7z -ttar a dummy ..\..\app\dist\*.dll ..\..\app\dist\*.pdb ..\..\app\dist\mailsync.exe -so | 7z -si -tgzip a .\mailsync.tar.gz
+          7z -ttar a dummy ..\..\app\dist\*.dll ..\..\app\dist\*.pdb ..\..\app\dist\mailsync.exe ..\..\app\dist\icu-tzdata -so | 7z -si -tgzip a .\mailsync.tar.gz
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: win-ia32-mailsync
           path: Windows/mailsync.tar.gz
@@ -201,7 +242,7 @@ jobs:
 
     steps:
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: win-ia32-mailsync
 
@@ -265,3 +306,60 @@ jobs:
           } else {
             Write-Host "OK mailsync install-check passed on Windows"
           }
+
+  # Drives the built mailsync.exe over IMAP and SMTP with TLS against a local CA, to show
+  # certificate validation defers to the Windows trust stores: a root in Root is trusted, an
+  # intermediate in Disallowed is not, and the hostname must match.
+  certificates-windows:
+    needs: build-windows
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: test/certificates
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: win-ia32-mailsync
+          path: ${{ runner.temp }}/mailsync
+
+      - name: Extract mailsync
+        shell: pwsh
+        working-directory: ${{ runner.temp }}/mailsync
+        run: tar -xzf mailsync.tar.gz
+
+      - name: Local CA, trusted and then distrusted
+        shell: bash
+        env:
+          # Otherwise Git Bash rewrites openssl's -subj "/CN=..." into a Windows path.
+          MSYS_NO_PATHCONV: 1
+        run: |
+          set -e
+          ./make_local_ca.sh localca
+          e2e() { python mailsync_cert_e2e.py --mailsync "$RUNNER_TEMP/mailsync/mailsync.exe" --ca-dir localca "$@"; }
+
+          e2e --host 127.0.0.1 --expect reject                    # root not trusted
+          e2e --host 127.0.0.1 --expect accept --accept leaf       # ...but the user accepted it
+          e2e --host 127.0.0.1 --expect reject --accept other      # the server's certificate changed
+          certutil -addstore Root localca/root.crt > /dev/null
+          e2e --host 127.0.0.1 --expect accept                     # IMAP and SMTP both over TLS
+          e2e --host 127.0.0.1 --expect accept --tls smtp          # SMTP's own check, IMAP in plaintext
+          e2e --host localhost --expect reject                     # name not in the certificate
+          e2e --host localhost --expect reject --tls smtp
+          e2e --host localhost --expect accept --accept leaf       # wrong name, but the user accepted it
+          e2e --host localhost --expect reject --allow-insecure    # "allow insecure SSL" doesn't bypass validation
+          e2e --host 127.0.0.1 --expect accept --allow-insecure    # ...and doesn't break a valid certificate
+          certutil -addstore Disallowed localca/int.crt > /dev/null
+          e2e --host 127.0.0.1 --expect reject                     # explicit distrust
+          e2e --host 127.0.0.1 --expect reject --tls smtp
+          certutil -delstore Disallowed "Mailspring Test Intermediate" > /dev/null
+          e2e --host 127.0.0.1 --expect accept
+          certutil -delstore Root "Mailspring Test Root" > /dev/null

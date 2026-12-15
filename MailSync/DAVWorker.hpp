@@ -48,8 +48,13 @@ class DAVWorker {
     // In-memory discovery cache for CalDAV
     bool calendarsDiscoveryComplete = false;
     string cachedCalendarHomeURL = "";
+    // The DAV:href of this account's own principal, retained from discovery so that
+    // runCalendars() can compare it against each calendar's DAV:owner. Empty when the
+    // server named no principal, which leaves ownership unknown rather than wrong.
+    string cachedCalPrincipalPath = "";
 
     bool validateCachedAddressBook();
+    void removeContactsInBook(shared_ptr<ContactBook> ab);
 
     // Rate limiting state (shared for CalDAV and CardDAV)
     // Implements RFC 6585 (429) and RFC 7231 (Retry-After) compliance
@@ -60,14 +65,11 @@ class DAVWorker {
     void applyRateLimitDelay();
     void recordRequestSuccess();
     void recordRateLimitResponse(int httpCode, const string& retryAfter);
-    int parseRetryAfter(const string& retryAfter);
 
 public:
     shared_ptr<Account> account;
 
     DAVWorker(shared_ptr<Account> account);
-    
-    void run();
     
     shared_ptr<ContactBook> resolveAddressBook();
     string resolveCalendarHomeURL();
@@ -92,7 +94,9 @@ public:
     void runForCalendar(string id, string name, string path);
     bool runForCalendarWithSyncToken(string calendarId, string url, shared_ptr<Calendar> calendar, int retryCount = 0);
 
-    void writeAndResyncEvent(shared_ptr<Event> event);
+    bool storeServerCopy(const string & calendarId, const string & calendarUrl, const string & href);
+    bool answerHiddenInvitation(shared_ptr<Calendar> calendar, shared_ptr<Event> event, const string & icsData, const set<string> & ownAddresses);
+    void writeAndResyncEvent(shared_ptr<Event> event, const string & icsData, const string & baseEtag, const set<string> & ownAddresses);
     void deleteEvent(shared_ptr<Event> event);
 
     const string getAuthorizationHeader();

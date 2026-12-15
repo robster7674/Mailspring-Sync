@@ -349,9 +349,8 @@ static struct mailimap_set * setFromIndexSet(IndexSet * indexSet)
     return imap_set;
 }
 
-static IndexSet * indexSetFromSet(struct mailimap_set * imap_set)
+static void addSetToIndexSet(IndexSet * indexSet, struct mailimap_set * imap_set)
 {
-    IndexSet * indexSet = IndexSet::indexSet();
     for(clistiter * cur = clist_begin(imap_set->set_list) ; cur != NULL ; cur = clist_next(cur)) {
         struct mailimap_set_item * item = (struct mailimap_set_item *) clist_content(cur);
         if (item->set_last == 0) {
@@ -364,6 +363,12 @@ static IndexSet * indexSetFromSet(struct mailimap_set * imap_set)
             indexSet->addRange(RangeMake(item->set_first, item->set_last - item->set_first));
         }
     }
+}
+
+static IndexSet * indexSetFromSet(struct mailimap_set * imap_set)
+{
+    IndexSet * indexSet = IndexSet::indexSet();
+    addSetToIndexSet(indexSet, imap_set);
     return indexSet;
 }
 
@@ -377,6 +382,11 @@ void IMAPSession::init()
     mAuthType = AuthTypeSASLNone;
     mConnectionType = ConnectionTypeClear;
     mCheckCertificateEnabled = true;
+    mObsoleteTLSAllowed = false;
+    mTLSCompatibilityLevel = MAILSTREAM_SSL_COMPAT_DEFAULT;
+    mLastTLSErrorDescription = NULL;
+    mAcceptedCertificateSHA256 = NULL;
+    mLastCertificateChain = NULL;
     mVoIPEnabled = true;
     mDelimiter = 0;
     
@@ -403,12 +413,12 @@ void IMAPSession::init()
     mModSequenceValue = 0;
     mFolderMsgCount = 0;
     mFirstUnseenUid = 0;
-    mYahooServer = false;
+    mCoremailServer = false;
     mRamblerRuServer = false;
     mHermesServer = false;
     mQipServer = false;
     mOutlookServer = false;
-    mIdleVanishedMessages = NULL;
+    mVanishedMessages = new HashMap();
     mLastFetchedSequenceNumber = 0;
     mCurrentFolder = NULL;
     pthread_mutex_init(&mIdleLock, NULL);
@@ -422,6 +432,7 @@ void IMAPSession::init()
     mAutomaticConfigurationDone = false;
     mShouldDisconnect = false;
     mLoginResponse = NULL;
+    mLoginResponseCode = NULL;
     mGmailUserDisplayName = NULL;
     mUnparsedResponseData = NULL;
 }
@@ -433,10 +444,11 @@ IMAPSession::IMAPSession()
 
 IMAPSession::~IMAPSession()
 {
-    MC_SAFE_RELEASE(mIdleVanishedMessages);
+    MC_SAFE_RELEASE(mVanishedMessages);
     MC_SAFE_RELEASE(mUnparsedResponseData);
     MC_SAFE_RELEASE(mGmailUserDisplayName);
     MC_SAFE_RELEASE(mLoginResponse);
+    MC_SAFE_RELEASE(mLoginResponseCode);
     MC_SAFE_RELEASE(mClientIdentity);
     MC_SAFE_RELEASE(mServerIdentity);
     MC_SAFE_RELEASE(mHostname);
@@ -446,6 +458,9 @@ IMAPSession::~IMAPSession()
     MC_SAFE_RELEASE(mWelcomeString);
     MC_SAFE_RELEASE(mDefaultNamespace);
     MC_SAFE_RELEASE(mCurrentFolder);
+    MC_SAFE_RELEASE(mLastTLSErrorDescription);
+    MC_SAFE_RELEASE(mAcceptedCertificateSHA256);
+    MC_SAFE_RELEASE(mLastCertificateChain);
     pthread_mutex_destroy(&mIdleLock);
     pthread_mutex_destroy(&mConnectionLoggerLock);
 }
@@ -540,6 +555,26 @@ bool IMAPSession::isCheckCertificateEnabled()
     return mCheckCertificateEnabled;
 }
 
+void IMAPSession::setObsoleteTLSAllowed(bool allowed)
+{
+    mObsoleteTLSAllowed = allowed;
+}
+
+bool IMAPSession::isObsoleteTLSAllowed()
+{
+    return mObsoleteTLSAllowed;
+}
+
+String * IMAPSession::lastTLSErrorDescription()
+{
+    return mLastTLSErrorDescription;
+}
+
+int IMAPSession::tlsCompatibilityLevel()
+{
+    return mTLSCompatibilityLevel;
+}
+
 void IMAPSession::setVoIPEnabled(bool enabled)
 {
     mVoIPEnabled = enabled;
@@ -555,6 +590,11 @@ String * IMAPSession::loginResponse()
     return mLoginResponse;
 }
 
+String * IMAPSession::loginResponseCode()
+{
+    return mLoginResponseCode;
+}
+
 Data * IMAPSession::unparsedResponseData()
 {
     return mUnparsedResponseData;
@@ -566,11 +606,29 @@ static bool hasError(int errorCode)
             (errorCode != MAILIMAP_NO_ERROR_NON_AUTHENTICATED));
 }
 
+void IMAPSession::setAcceptedCertificateSHA256(String * sha256)
+{
+    MC_SAFE_REPLACE_COPY(String, mAcceptedCertificateSHA256, sha256);
+}
+
+String * IMAPSession::acceptedCertificateSHA256()
+{
+    return mAcceptedCertificateSHA256;
+}
+
+Array * IMAPSession::lastCertificateChain()
+{
+    return mLastCertificateChain;
+}
+
 bool IMAPSession::checkCertificate()
 {
+    MC_SAFE_REPLACE_RETAIN(Array, mLastCertificateChain, mailcore::certificateChain(mImap->imap_stream));
     if (!isCheckCertificateEnabled())
         return true;
-    return mailcore::checkCertificate(mImap->imap_stream, hostname());
+    if (mailcore::checkCertificate(mImap->imap_stream, hostname()))
+        return true;
+    return mailcore::isAcceptedCertificate(mLastCertificateChain, mAcceptedCertificateSHA256);
 }
 
 void IMAPSession::body_progress(size_t current, size_t maximum, void * context)
@@ -636,12 +694,15 @@ static bool isIPAddress(const char * hostname)
 
 static void ssl_callback(struct mailstream_ssl_context * ssl_context, void * data)
 {
+    IMAPSession * session = (IMAPSession *) data;
+
     // Set the Server Name Indication (SNI) for TLS connections
     // SNI only makes sense for hostnames, not IP addresses
-    const char * hostname = (const char *) data;
+    const char * hostname = session->hostname() != NULL ? MCUTF8(session->hostname()) : NULL;
     if (hostname != NULL && !isIPAddress(hostname)) {
         mailstream_ssl_set_server_name(ssl_context, (char *) hostname);
     }
+    mailstream_ssl_set_compatibility_level(ssl_context, session->mTLSCompatibilityLevel);
 }
 
 void IMAPSession::setup()
@@ -672,14 +733,83 @@ void IMAPSession::unsetup()
         mailimap_free(imap);
         imap = NULL;
     }
-    
+
+    // A new connection is told about these expunges again, and UIDVALIDITY may change
+    // before it is, so anything still undrained here is not safe to keep.
+    mVanishedMessages->removeAllObjects();
+
+    // Nothing is selected on the next connection until select() runs. Left set, this makes
+    // collectVanishedFromLastResponse() read the reconnect's LOGIN/NAMESPACE response as if
+    // it belonged to a selected mailbox.
+    MC_SAFE_RELEASE(mCurrentFolder);
+
     mState = STATE_DISCONNECTED;
 }
 
 void IMAPSession::connect(ErrorCode * pError)
 {
+    MC_SAFE_RELEASE(mLastTLSErrorDescription);
+    MC_SAFE_RELEASE(mLastCertificateChain);
+
+    if (mConnectionType == ConnectionTypeClear) {
+        mTLSCompatibilityLevel = MAILSTREAM_SSL_COMPAT_DEFAULT;
+        connectWithCurrentCompatibilityLevel(pError);
+        return;
+    }
+
+    // Modern OpenSSL rejects handshakes that older mail servers still require,
+    // while Apple's Security.framework accepts them - which is why such servers
+    // work on macOS and fail elsewhere. Start strict and relax only after the
+    // backend itself rejected the negotiation, so a healthy server is never
+    // downgraded and an unreachable one is not retried pointlessly.
+    int maxLevel = mObsoleteTLSAllowed ? MAILSTREAM_SSL_COMPAT_OBSOLETE : MAILSTREAM_SSL_COMPAT_LEGACY;
+
+    for (int level = MAILSTREAM_SSL_COMPAT_DEFAULT; level <= maxLevel; level++) {
+        mTLSCompatibilityLevel = level;
+        connectWithCurrentCompatibilityLevel(pError);
+
+        if (* pError == ErrorNone) {
+            if (level != MAILSTREAM_SSL_COMPAT_DEFAULT) {
+                MCLog("%s uses outdated encryption, connected at TLS compatibility level %i",
+                      MCUTF8(mHostname), level);
+            }
+            // A rejection at a weaker level isn't why anything later on this connection fails.
+            MC_SAFE_RELEASE(mLastTLSErrorDescription);
+            return;
+        }
+
+        if (!mailstream_ssl_has_last_error()) {
+            // Not a negotiation failure - the host is unreachable, refused the
+            // connection or dropped it. Retrying with weaker crypto cannot help.
+            // Drop any reason recorded at an earlier level so callers don't
+            // report a stale rejection for a failure that wasn't one. It stays
+            // in the log either way.
+            MC_SAFE_RELEASE(mLastTLSErrorDescription);
+            return;
+        }
+
+        MC_SAFE_REPLACE_RETAIN(String, mLastTLSErrorDescription,
+                               String::stringWithUTF8Characters(mailstream_ssl_get_last_error()));
+
+        MCLog("TLS handshake with %s rejected at compatibility level %i: %s",
+              MCUTF8(mHostname), level, mailstream_ssl_get_last_error());
+    }
+
+    if (!mObsoleteTLSAllowed) {
+        MCLog("%s requires obsolete TLS. Enable \"Allow insecure SSL\" for this account to connect anyway.",
+              MCUTF8(mHostname));
+    }
+}
+
+void IMAPSession::connectWithCurrentCompatibilityLevel(ErrorCode * pError)
+{
     int r;
-    
+
+    // The handshake resets this, but a connection that fails before reaching it
+    // would otherwise leave the previous attempt's reason in place, and the
+    // caller would read it as belonging to this one.
+    mailstream_ssl_clear_last_error();
+
     setup();
 
     MCLog("connect %s", MCUTF8DESC(this));
@@ -700,9 +830,9 @@ void IMAPSession::connect(ErrorCode * pError)
             goto close;
         }
 
-        r = mailimap_socket_starttls_with_callback(mImap, ssl_callback, (void *) MCUTF8(mHostname));
+        r = mailimap_socket_starttls_with_callback(mImap, ssl_callback, this);
         if (hasError(r)) {
-            MCLog("no TLS %i", r);
+            MCLog("no TLS %i (%s)", r, mailstream_ssl_get_last_error());
             * pError = ErrorTLSNotAvailable;
             goto close;
         }
@@ -716,10 +846,10 @@ void IMAPSession::connect(ErrorCode * pError)
 
         case ConnectionTypeTLS:
         r = mailimap_ssl_connect_voip_with_callback(mImap, MCUTF8(mHostname), mPort, isVoIPEnabled(),
-            ssl_callback, (void *) MCUTF8(mHostname));
+            ssl_callback, this);
         MCLog("TLS ssl connect %s %u %u", MCUTF8(mHostname), mPort, r);
         if (hasError(r)) {
-            MCLog("connect error %i", r);
+            MCLog("connect error %i (%s)", r, mailstream_ssl_get_last_error());
             * pError = ErrorConnection;
             goto close;
         }
@@ -754,9 +884,9 @@ void IMAPSession::connect(ErrorCode * pError)
     
     if (mImap->imap_response != NULL) {
         MC_SAFE_REPLACE_RETAIN(String, mWelcomeString, String::stringWithUTF8Characters(mImap->imap_response));
-        mYahooServer = (mWelcomeString->locationOfString(MCSTR("yahoo.com")) != -1);
+        mCoremailServer = (mWelcomeString->locationOfString(MCSTR("Coremail System IMap Server Ready")) != -1);
 #ifdef LIBETPAN_HAS_MAILIMAP_163_WORKAROUND
-        if (mWelcomeString->locationOfString(MCSTR("Coremail System IMap Server Ready")) != -1)
+        if (mCoremailServer)
             mailimap_set_163_workaround_enabled(mImap, 1);
 #endif
         if (mWelcomeString->locationOfString(MCSTR("Courier-IMAP")) != -1) {
@@ -797,6 +927,10 @@ close:
 
 void IMAPSession::connectIfNeeded(ErrorCode * pError)
 {
+    // Every command funnels through here, so this is where we pick up VANISHED that arrived
+    // alongside the previous one. libetpan holds that response only until the next is parsed.
+    collectVanishedFromLastResponse();
+
     if (mShouldDisconnect) {
         disconnect();
         mShouldDisconnect = false;
@@ -967,6 +1101,12 @@ void IMAPSession::login(ErrorCode * pError)
             response = String::stringWithUTF8Characters(mImap->imap_response);
         }
         MC_SAFE_REPLACE_COPY(String, mLoginResponse, response);
+        // libetpan keeps a response code it has no type for, which is every RFC 5530 code, in rsp_atom.
+        String * code = NULL;
+        if (mImap->imap_response_info != NULL && mImap->imap_response_info->rsp_atom != NULL) {
+            code = String::stringWithUTF8Characters(mImap->imap_response_info->rsp_atom)->uppercaseString();
+        }
+        MC_SAFE_REPLACE_COPY(String, mLoginResponseCode, code);
         if (response->locationOfString(MCSTR("not enabled for IMAP use")) != -1) {
             * pError = ErrorGmailIMAPNotEnabled;
         }
@@ -1038,6 +1178,17 @@ void IMAPSession::login(ErrorCode * pError)
     enableFeatures();
 
     if (isAutomaticConfigurationEnabled()) {
+        if (shouldSendClientIdentity()) {
+            IMAPIdentity * serverIdentity = identity(clientIdentity(), pError);
+            if (* pError != ErrorNone) {
+                MCLog("fetch identity failed");
+                return;
+            }
+            else {
+                MC_SAFE_REPLACE_RETAIN(IMAPIdentity, mServerIdentity, serverIdentity);
+            }
+        }
+
         bool hasDefaultNamespace = false;
         if (isNamespaceEnabled()) {
             HashMap * result = fetchNamespace(pError);
@@ -1079,22 +1230,6 @@ void IMAPSession::login(ErrorCode * pError)
             setDefaultNamespace(defaultNamespace);
         }
         
-#if 0
-/* This code is sensitive to the escaping of fields in the identity response,
- (breaks ProtonMail support) and isn't used anywhere in Mailspring. See
- https://github.com/Foundry376/Mailspring/issues/429
-*/
-        if (isIdentityEnabled()) {
-            IMAPIdentity * serverIdentity = identity(clientIdentity(), pError);
-            if (* pError != ErrorNone) {
-                // Ignore identity errors
-                MCLog("fetch identity failed");
-            }
-            else {
-                MC_SAFE_REPLACE_RETAIN(IMAPIdentity, mServerIdentity, serverIdentity);
-            }
-        }
-#endif
     }
     else {
         // TODO: namespace should be shared with other sessions for non automatic namespace.
@@ -1364,12 +1499,20 @@ void IMAPSession::noop(ErrorCode * pError)
     if (mImap->imap_stream != NULL) {
         r = mailimap_noop(mImap);
         if (r == MAILIMAP_ERROR_STREAM) {
+            // Note: like every other command here, so the next call reconnects instead of
+            // reusing a connection the server has closed (Dovecot's BYE on UIDVALIDITY change).
+            mShouldDisconnect = true;
             * pError = ErrorConnection;
         }
         if (r == MAILIMAP_ERROR_NOOP) {
             * pError = ErrorNoop;
         }
     }
+}
+
+String * IMAPSession::currentFolder()
+{
+    return mCurrentFolder;
 }
 
 #pragma mark mailbox flags conversion
@@ -2020,24 +2163,55 @@ void IMAPSession::moveMessages(String * folder, IndexSet * uidSet, String * dest
 }
 
 void IMAPSession::findUIDsOfRecentHeaderMessageID(String * folder, String * headerMessageID, IndexSet * uids) {
-    IndexSet * set = new IndexSet();
+    IndexSet * set = IndexSet::indexSet();
     ErrorCode err;
 
-    selectIfNeeded(folder, &err);
+    // Always re-SELECT: mFolderMsgCount is captured by select() alone and an untagged EXISTS
+    // does not refresh it, so on a folder this session already had selected the range below
+    // would stop short of a copy the SMTP gateway filed after that SELECT - on every retry.
+    loginIfNeeded(&err);
+    if (err != ErrorNone) {
+        return;
+    }
+    select(folder, &err);
     if (err != ErrorNone) {
         return;
     }
     
-    int min = lastFolderMessageCount() > 15 ? (lastFolderMessageCount() - 15) : 0;
-    set->addRange(RangeMake(min, lastFolderMessageCount() - min));
-    Array * lastFew = fetchMessagesByNumber(folder, IMAPMessagesRequestKindHeaders, set, nullptr, &err);
+    // Sequence numbers start at 1: a range starting at 0 is sent as "*:N", which is only
+    // message N, so in a folder of 15 messages or fewer only the newest one was checked.
+    unsigned int count = lastFolderMessageCount();
+    if (count == 0) {
+        return;
+    }
+    unsigned int min = count > 15 ? (count - 15) : 1;
+    set->addRange(RangeMake(min, count - min));
+
+    // Outlook.com (smtp-mail.outlook.com) replaces the Message-ID of submitted mail with one of
+    // its own (<...@...PROD.OUTLOOK.COM>) and keeps the client's in X-Microsoft-Original-Message-ID,
+    // so the copy it files in Sent can only be matched on that header.
+    String * originalMessageIDHeader = MCSTR("X-Microsoft-Original-Message-ID");
+    Array * lastFew = fetchMessagesByNumberWithExtraHeaders(folder, IMAPMessagesRequestKindHeaders, set, nullptr,
+                                                            Array::arrayWithObject(originalMessageIDHeader), &err);
     if (err != ErrorNone) {
         return;
     }
-    
+
     for (int ii = 0; ii < lastFew->count(); ii ++) {
         auto msg = (IMAPMessage *)lastFew->objectAtIndex(ii);
         if (msg->header()->messageID()->isEqual(headerMessageID)) {
+            uids->addIndex(msg->uid());
+            continue;
+        }
+        String * original = msg->header()->extraHeaderValueForName(originalMessageIDHeader);
+        if (original == NULL) {
+            continue;
+        }
+        original = original->stripWhitespace();
+        if (original->hasPrefix(MCSTR("<")) && original->hasSuffix(MCSTR(">")) && original->length() > 2) {
+            original = original->substringWithRange(RangeMake(1, original->length() - 2));
+        }
+        if (original->isEqual(headerMessageID)) {
             uids->addIndex(msg->uid());
         }
     }
@@ -2732,7 +2906,10 @@ IMAPSyncResult * IMAPSession::fetchMessages(String * folder, IMAPMessagesRequest
     
     vanishedMessages = NULL;
     if (vanished != NULL) {
+        // mailimap_*_fetch_qresync hands us ownership of this struct.
         vanishedMessages = indexSetFromSet(vanished->qr_known_uids);
+        mailimap_qresync_vanished_free(vanished);
+        vanished = NULL;
     }
     
     mBodyProgressEnabled = true;
@@ -2938,6 +3115,82 @@ Data * IMAPSession::fetchMessageByNumber(String * folder, uint32_t number,
                                          IMAPProgressCallback * progressCallback, ErrorCode * pError)
 {
     return fetchMessage(folder, false, number, progressCallback, pError);
+}
+
+HashMap * IMAPSession::fetchMessagesRawByUID(String * folder, IndexSet * uids,
+                                             IMAPProgressCallback * progressCallback, ErrorCode * pError)
+{
+    struct mailimap_section * section;
+    struct mailimap_fetch_att * fetch_att;
+    struct mailimap_fetch_type * fetch_type;
+    struct mailimap_set * set;
+    clist * fetch_result;
+    clistiter * iter;
+    int r;
+
+    selectIfNeeded(folder, pError);
+    if (* pError != ErrorNone)
+        return NULL;
+
+    mProgressItemsCount = 0;
+    mProgressCallback = progressCallback;
+
+    section = mailimap_section_new(NULL);
+    fetch_att = mailimap_fetch_att_new_body_peek_section(section);
+    fetch_type = mailimap_fetch_type_new_fetch_att(fetch_att);
+    set = setFromIndexSet(uids);
+    r = mailimap_uid_fetch(mImap, set, fetch_type, &fetch_result);
+    mailimap_set_free(set);
+    mailimap_fetch_type_free(fetch_type);
+    mProgressCallback = NULL;
+
+    if (r == MAILIMAP_ERROR_STREAM) {
+        mShouldDisconnect = true;
+        * pError = ErrorConnection;
+        return NULL;
+    }
+    else if (r == MAILIMAP_ERROR_PARSE) {
+        mShouldDisconnect = true;
+        * pError = ErrorParse;
+        return NULL;
+    }
+    else if (hasError(r)) {
+        * pError = ErrorFetch;
+        return NULL;
+    }
+
+    HashMap * result = HashMap::hashMap();
+    for (iter = clist_begin(fetch_result) ; iter != NULL ; iter = clist_next(iter)) {
+        struct mailimap_msg_att * msg_att = (struct mailimap_msg_att *) clist_content(iter);
+        uint32_t uid = 0;
+        char * text = NULL;
+        size_t text_length = 0;
+        clistiter * cur;
+        // A UID FETCH response always carries UID (RFC 3501 6.4.8); the body section is the
+        // part this fetch asked for.
+        for (cur = clist_begin(msg_att->att_list) ; cur != NULL ; cur = clist_next(cur)) {
+            struct mailimap_msg_att_item * item = (struct mailimap_msg_att_item *) clist_content(cur);
+            if (item->att_type != MAILIMAP_MSG_ATT_ITEM_STATIC) {
+                continue;
+            }
+            struct mailimap_msg_att_static * att_static = item->att_data.att_static;
+            if (att_static->att_type == MAILIMAP_MSG_ATT_UID) {
+                uid = att_static->att_data.att_uid;
+            }
+            else if (att_static->att_type == MAILIMAP_MSG_ATT_BODY_SECTION) {
+                text = att_static->att_data.att_body_section->sec_body_part;
+                text_length = att_static->att_data.att_body_section->sec_length;
+            }
+        }
+        if (uid == 0 || text == NULL) {
+            continue;
+        }
+        result->setObjectForKey(Value::valueWithUnsignedIntValue(uid), Data::dataWithBytes(text, (unsigned int) text_length));
+    }
+    mailimap_fetch_list_free(fetch_result);
+
+    * pError = ErrorNone;
+    return result;
 }
 
 Data * IMAPSession::fetchMessage(String * folder, bool identifier_is_uid, uint32_t identifier,
@@ -3567,11 +3820,29 @@ static struct mailimap_search_key * searchKeyFromSearchExpression(IMAPSearchExpr
         {
             return mailimap_search_key_new_not(searchKeyFromSearchExpression(expression->leftExpression()));
         }
+        case IMAPSearchKindFuzzy:
+        {
+            return mailimap_search_key_new_fuzzy(searchKeyFromSearchExpression(expression->leftExpression()));
+        }
 
         default:
         MCAssert(0);
         return NULL;
     }
+}
+
+bool IMAPSession::supportsFuzzySearch()
+{
+    return mailimap_has_extension(mImap, (char *)"SEARCH=FUZZY");
+}
+
+bool IMAPSession::acceptsNonSynchronizingLiterals()
+{
+    // LITERAL+, or LITERAL- for literals up to 4096 bytes (RFC 7888). Gmail has always been
+    // sent them here, whatever it advertises. iCloud advertises XAPPLELITERAL in place of
+    // LITERAL+ and accepts {n+} literals in SEARCH (live, Mailspring-Sync #164, 2026-10-25).
+    return mIsGmail || mailimap_has_extension(mImap, (char *)"LITERAL+") || mailimap_has_extension(mImap, (char *)"LITERAL-")
+        || mailimap_has_extension(mImap, (char *)"XAPPLELITERAL");
 }
 
 IndexSet * IMAPSession::search(String * folder, IMAPSearchExpression * expression, ErrorCode * pError)
@@ -3584,14 +3855,15 @@ IndexSet * IMAPSession::search(String * folder, IMAPSearchExpression * expressio
 
     clist * result_list = NULL;
     
-    const char * charset = "utf-8";
-    if (mYahooServer) {
-        charset = NULL;
-    }
-    
+    // Yahoo answers BAD to any other spelling of the charset and then reads the literal that
+    // follows as a command of its own (live, Mailspring-Sync #164, 2026-10-25); without
+    // CHARSET it answers no results and no error.
+    const char * charset = "UTF-8";
+
+    // A quoted string is 7-bit only (RFC 3501 4.3), so non-ASCII terms go as literals.
     int r;
     key = searchKeyFromSearchExpression(expression);
-    if (mIsGmail) {
+    if (acceptsNonSynchronizingLiterals()) {
         r = mailimap_uid_search_literalplus(mImap, charset, key, &result_list);
     }
     else {
@@ -3754,33 +4026,9 @@ void IMAPSession::idle(String * folder, uint32_t lastKnownUID, ErrorCode * pErro
         return;
     }
 
-    // Extract VANISHED UIDs from the IDLE response before the next IMAP command
-    // overwrites rsp_extension_list. The server sends VANISHED during IDLE when
-    // messages are expunged, but won't re-report them in a subsequent FETCH
-    // CHANGEDSINCE since it considers this connection already informed.
-    MC_SAFE_RELEASE(mIdleVanishedMessages);
-    mIdleVanishedMessages = NULL;
-    if (mQResyncEnabled && mImap->imap_response_info != NULL) {
-        clistiter * cur;
-        for (cur = clist_begin(mImap->imap_response_info->rsp_extension_list);
-             cur != NULL; cur = clist_next(cur)) {
-            struct mailimap_extension_data * ext_data;
-            ext_data = (struct mailimap_extension_data *) clist_content(cur);
-            if (ext_data->ext_extension->ext_id != MAILIMAP_EXTENSION_QRESYNC) {
-                continue;
-            }
-            if (ext_data->ext_type != MAILIMAP_QRESYNC_TYPE_VANISHED) {
-                continue;
-            }
-            struct mailimap_qresync_vanished * vanished;
-            vanished = (struct mailimap_qresync_vanished *) ext_data->ext_data;
-            if (vanished != NULL && vanished->qr_known_uids != NULL) {
-                mIdleVanishedMessages = indexSetFromSet(vanished->qr_known_uids);
-                mIdleVanishedMessages->retain();
-            }
-            break;
-        }
-    }
+    // Harvest what the server reported while we idled, before the next command overwrites
+    // rsp_extension_list. A later FETCH CHANGEDSINCE will not repeat it.
+    collectVanishedFromLastResponse();
 
     * pError = ErrorNone;
 }
@@ -4354,10 +4602,39 @@ void IMAPSession::capabilitySetWithSessionState(IndexSet * capabilities)
     if (mailimap_has_extension(mImap, (char *)"MOVE")) {
         capabilities->addIndex(IMAPCapabilityMove);
     }
+    if (mailimap_has_uidplus(mImap)) {
+        capabilities->addIndex(IMAPCapabilityUIDPlus);
+    }
     if (mailimap_has_extension(mImap, (char *)"XYMHIGHESTMODSEQ")) {
         capabilities->addIndex(IMAPCapabilityXYMHighestModseq);
     }
     applyCapabilities(capabilities);
+}
+
+uint32_t IMAPSession::messageLimit()
+{
+    if (mImap == NULL || mImap->imap_connection_info == NULL ||
+        mImap->imap_connection_info->imap_capability == NULL) {
+        return 0;
+    }
+    clist * caps = mImap->imap_connection_info->imap_capability->cap_list;
+    for (clistiter * cur = clist_begin(caps); cur != NULL; cur = clist_next(cur)) {
+        struct mailimap_capability * cap = (struct mailimap_capability *) clist_content(cur);
+        if (cap->cap_type == MAILIMAP_CAPABILITY_NAME && cap->cap_data.cap_name != NULL &&
+            strncasecmp(cap->cap_data.cap_name, "MESSAGELIMIT=", 13) == 0) {
+            return (uint32_t) strtoul(cap->cap_data.cap_name + 13, NULL, 10);
+        }
+    }
+    return 0;
+}
+
+bool IMAPSession::lastResponseHitMessageLimit()
+{
+    // libetpan keeps the last unrecognised response code of each response in rsp_atom, and
+    // replaces imap_response_info for every response, so this reflects only the last command.
+    return mImap != NULL && mImap->imap_response_info != NULL &&
+        mImap->imap_response_info->rsp_atom != NULL &&
+        strcasecmp(mImap->imap_response_info->rsp_atom, "MESSAGELIMIT") == 0;
 }
 
 IndexSet * IMAPSession::storedCapabilities() {
@@ -4450,9 +4727,76 @@ void IMAPSession::setQResyncEnabled(bool enabled)
     }
 }
 
-IndexSet * IMAPSession::idleVanishedMessages()
+void IMAPSession::collectVanishedFromLastResponse()
 {
-    return mIdleVanishedMessages;
+    // Untagged VANISHED requires QRESYNC and always refers to the selected mailbox.
+    if (!mQResyncEnabled || mImap == NULL || mCurrentFolder == NULL) {
+        return;
+    }
+    // libetpan's extension commands (NAMESPACE, ID, SORT, ACL, ANNOTATEMORE) free the list
+    // and leave it NULL rather than empty after consuming their own response
+    // (libetpan/src/low-level/imap/namespace.c:105-108), and clist_begin() is a macro
+    // that dereferences its argument (libetpan/src/data-types/clist.h:106).
+    if (mImap->imap_response_info == NULL || mImap->imap_response_info->rsp_extension_list == NULL) {
+        return;
+    }
+
+    IndexSet * collected = NULL;
+
+    // One response can carry several VANISHED lines (one per expunge seen during a long
+    // IDLE), so walk the whole list rather than stopping at the first entry.
+    for (clistiter * cur = clist_begin(mImap->imap_response_info->rsp_extension_list);
+         cur != NULL; cur = clist_next(cur)) {
+        struct mailimap_extension_data * ext_data;
+        ext_data = (struct mailimap_extension_data *) clist_content(cur);
+        if (ext_data->ext_extension->ext_id != MAILIMAP_EXTENSION_QRESYNC) {
+            continue;
+        }
+        if (ext_data->ext_type != MAILIMAP_QRESYNC_TYPE_VANISHED) {
+            continue;
+        }
+        struct mailimap_qresync_vanished * vanished;
+        vanished = (struct mailimap_qresync_vanished *) ext_data->ext_data;
+        if (vanished == NULL) {
+            continue; // already claimed by libetpan's get_vanished() or by an earlier pass
+        }
+        // Claim it the way get_vanished() does, so a second pass can't report it twice.
+        ext_data->ext_data = NULL;
+        if (collected == NULL) {
+            // owned rather than autoreleased: this runs on every command, and not every
+            // thread driving a session holds an autorelease pool.
+            collected = new IndexSet();
+        }
+        addSetToIndexSet(collected, vanished->qr_known_uids);
+        mailimap_qresync_vanished_free(vanished);
+    }
+
+    if (collected == NULL) {
+        return;
+    }
+
+    IndexSet * existing = (IndexSet *) mVanishedMessages->objectForKey(mCurrentFolder);
+    if (existing != NULL) {
+        existing->addIndexSet(collected);
+    }
+    else {
+        mVanishedMessages->setObjectForKey(mCurrentFolder, collected);
+    }
+    MC_SAFE_RELEASE(collected);
+}
+
+IndexSet * IMAPSession::takeVanishedMessages(String * folder)
+{
+    collectVanishedFromLastResponse();
+
+    IndexSet * result = (IndexSet *) mVanishedMessages->objectForKey(folder);
+    if (result == NULL) {
+        return NULL;
+    }
+    result->retain();
+    result->autorelease();
+    mVanishedMessages->removeObjectForKey(folder);
+    return result;
 }
 
 bool IMAPSession::isIdentityEnabled()
@@ -4618,6 +4962,18 @@ bool IMAPSession::enableFeature(String * feature)
     mailimap_capability_data_free(result);
     
     return true;
+}
+
+// isIdentityEnabled() says the server supports RFC 2971 ID; this decides whether we send
+// ours. Coremail servers (NetEase 163/126/yeah.net and custom-domain hosts) accept LOGIN but
+// reject SELECT with "Unsafe Login" until the client sends ID (offlineimap #696,
+// nextcloud/mail #10679). The exchange is limited to them, and to callers that supplied
+// identity fields, because a failed ID aborts the login and other servers' ID responses
+// have not been audited against MailCore's parser. ID is optional (RFC 2971 §3), so the
+// servers that don't get one see what they always have.
+bool IMAPSession::shouldSendClientIdentity()
+{
+    return mCoremailServer && isIdentityEnabled() && clientIdentity()->allInfoKeys()->count() > 0;
 }
 
 void IMAPSession::enableFeatures()

@@ -15,22 +15,31 @@ mkdir -p "$APP_DIST_DIR"
 if [[ "$OSTYPE" == "darwin"* ]]; then
   cd "$MAILSYNC_DIR"
   gem install xcpretty;
+  # Without SIGN_BUILD=true the binary is ad-hoc signed, so builds without the
+  # Developer ID certificate (pull requests, local checkouts) still succeed and run.
+  SIGNING_ARGS=()
+  if [[ "$SIGN_BUILD" != "true" ]]; then
+    SIGNING_ARGS=(CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
+  fi
   # Build universal binary for both arm64 and x86_64
-  set -o pipefail && xcodebuild -scheme mailsync -configuration Release -destination 'generic/platform=macOS' ONLY_ACTIVE_ARCH=NO ARCHS="arm64 x86_64" | xcpretty;
+  set -o pipefail && xcodebuild -scheme mailsync -configuration Release -destination 'generic/platform=macOS' ONLY_ACTIVE_ARCH=NO ARCHS="arm64 x86_64" "${SIGNING_ARGS[@]}" | xcpretty;
 
-  # the xcodebuild copies the build products to the APP_ROOT_DIR and codesigns
-  # them for us. We just need to tar them up and move them to the artifacts folder
+  # the xcodebuild copies the build products and the ICU time zone files to the
+  # APP_ROOT_DIR and codesigns them for us. We just need to tar them up and move
+  # them to the artifacts folder
   cd "$APP_ROOT_DIR"
   if [ -e "mailsync.dSYM.zip" ]; then
-    tar -czf "$APP_DIST_DIR/mailsync.tar.gz" mailsync.dSYM.zip mailsync
+    tar -czf "$APP_DIST_DIR/mailsync.tar.gz" mailsync.dSYM.zip mailsync icu-tzdata
   else
-    tar -czf "$APP_DIST_DIR/mailsync.tar.gz" mailsync
+    tar -czf "$APP_DIST_DIR/mailsync.tar.gz" mailsync icu-tzdata
   fi
 
 elif [[ "$OSTYPE" == "linux-gnu" ]]; then
   echo "Building and installing libetpan..."
   cd "$MAILSYNC_DIR/Vendor/libetpan"
-  ./autogen.sh --with-openssl=/opt/openssl
+  # --disable-db: with libdb-dev installed, libetpan's cache code needs -ldb,
+  # which the static link below doesn't pass and the package doesn't ship.
+  ./autogen.sh --with-openssl=/opt/openssl --disable-db
   make >/dev/null
   sudo make install prefix=/usr >/dev/null
 
@@ -51,6 +60,10 @@ elif [[ "$OSTYPE" == "linux-gnu" ]]; then
   # copy build product into the client working directory.
   cp "$MAILSYNC_DIR/mailsync" "$APP_ROOT_DIR/mailsync.bin"
 
+  # mailsync reads time zones from these, beside its binary (see useShippedZoneFiles)
+  mkdir -p "$APP_ROOT_DIR/icu-tzdata"
+  cp "$MAILSYNC_DIR/Vendor/icu-tzdata/"*.res "$APP_ROOT_DIR/icu-tzdata/"
+
   # copy libsasl2 (and potentially others - just add to grep expression)
   # into the target directory since we don't want to depend on installed version
   ldd "$MAILSYNC_DIR/mailsync" | grep "=> /" | awk '{print $3}' | grep "libsasl2" | xargs -I '{}' cp -v '{}' "$APP_ROOT_DIR"
@@ -65,7 +78,7 @@ elif [[ "$OSTYPE" == "linux-gnu" ]]; then
 
   # Zip this stuff up so we can push it to S3 as a single artifacts
   cd "$APP_ROOT_DIR"
-  tar -czf "$APP_DIST_DIR/mailsync.tar.gz" --wildcards *.so* mailsync mailsync.bin
+  tar -czf "$APP_DIST_DIR/mailsync.tar.gz" --wildcards *.so* mailsync mailsync.bin icu-tzdata
 else
   echo "Mailsync does not build on $OSTYPE yet.";
 fi

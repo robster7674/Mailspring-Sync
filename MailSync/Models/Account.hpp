@@ -48,8 +48,10 @@ public:
     string IMAPPassword();
     string IMAPSecurity();
     bool IMAPAllowInsecureSSL();
+    string IMAPCertificateSHA256();
 
     bool isICloud();
+    bool isMicrosoft();
 
     unsigned int SMTPPort();
     string SMTPHost();
@@ -57,8 +59,12 @@ public:
     string SMTPPassword();
     string SMTPSecurity();
     bool SMTPAllowInsecureSSL();
+    string SMTPCertificateSHA256();
     string SMTPVerification();
     bool createHelperFolders();
+    bool sendsViaGraph();
+    bool syncsCalendarsViaGraph();
+    bool syncsContactsViaGraph();
 
     string tableName();
     string constructorName();

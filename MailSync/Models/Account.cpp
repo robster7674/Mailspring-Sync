@@ -9,8 +9,10 @@
 //  in 'LICENSE.md', which is part of the Mailspring-Sync package.
 //
 
+#include <algorithm>
 #include "Account.hpp"
 #include "MailUtils.hpp"
+#include "strlib.h"
 #include "Thread.hpp"
 #include "Message.hpp"
 
@@ -121,8 +123,18 @@ bool Account::IMAPAllowInsecureSSL() {
     return _data["settings"]["imap_allow_insecure_ssl"].get<bool>();
 }
 
+// SHA-256 of a certificate the user reviewed and accepted although it failed validation.
+string Account::IMAPCertificateSHA256() {
+    json & s = _data["settings"];
+    return s.count("imap_certificate_sha256") && s["imap_certificate_sha256"].is_string() ? s["imap_certificate_sha256"].get<string>() : "";
+}
+
 bool Account::isICloud() {
     return IMAPHost().find("imap.mail.me.com") != string::npos;
+}
+
+bool Account::isMicrosoft() {
+    return provider() == "office365" || provider() == "outlook";
 }
 
 unsigned int Account::SMTPPort() {
@@ -152,6 +164,11 @@ bool Account::SMTPAllowInsecureSSL() {
     return _data["settings"]["smtp_allow_insecure_ssl"].get<bool>();
 }
 
+string Account::SMTPCertificateSHA256() {
+    json & s = _data["settings"];
+    return s.count("smtp_certificate_sha256") && s["smtp_certificate_sha256"].is_string() ? s["smtp_certificate_sha256"].get<string>() : "";
+}
+
 string Account::SMTPVerification() {
     json & s = _data["settings"];
     return s.count("smtp_verification") ? s["smtp_verification"].get<string>() : "";
@@ -160,6 +177,28 @@ string Account::SMTPVerification() {
 bool Account::createHelperFolders() {
     json & s = _data["settings"];
     return s.count("create_helper_folders") ? s["create_helper_folders"].get<bool>() : true;
+}
+
+// Set by the client's Microsoft onboarding only when the user consented to Graph Mail.Send
+// and Mail.ReadWrite. Accounts authorized before that keep sending over SMTP: their refresh
+// tokens cannot be exchanged for a Graph mail token without the user signing in again.
+bool Account::sendsViaGraph() {
+    json & s = _data["settings"];
+    return s.count("graph_send") && s["graph_send"].is_boolean() && s["graph_send"].get<bool>();
+}
+
+// A shared mailbox signs in as its owner (smtp_username), so Graph's /me would be the owner's
+// calendars rather than the mailbox's.
+bool Account::syncsCalendarsViaGraph() {
+    if (!isMicrosoft()) {
+        return false;
+    }
+    return SMTPUsername() == "" || equalsIgnoreCase(SMTPUsername(), emailAddress());
+}
+
+// The same accounts as calendars, for the same reason: /me would be a shared mailbox's owner.
+bool Account::syncsContactsViaGraph() {
+    return syncsCalendarsViaGraph();
 }
 
 string Account::constructorName() {

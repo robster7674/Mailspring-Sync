@@ -63,6 +63,10 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>legacy_stdio_definitions.lib;libcurl.lib;libxml2.lib;zlib.lib;iconv.lib;dbghelp.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;Ws2_32.lib;Dnsapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PostBuildEvent>
+      <Command>xcopy /Y /I /Q "$(ProjectDir)..\Vendor\icu-tzdata\*.res" "$(OutDir)icu-tzdata\"</Command>
+      <Message>Copy the ICU time zone files beside mailsync.exe</Message>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <ClCompile>
@@ -83,6 +87,10 @@
       <OptimizeReferences>true</OptimizeReferences>
       <AdditionalDependencies>legacy_stdio_definitions.lib;libcurl.lib;libxml2.lib;zlib.lib;iconv.lib;dbghelp.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;Ws2_32.lib;Dnsapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PostBuildEvent>
+      <Command>xcopy /Y /I /Q "$(ProjectDir)..\Vendor\icu-tzdata\*.res" "$(OutDir)icu-tzdata\"</Command>
+      <Message>Copy the ICU time zone files beside mailsync.exe</Message>
+    </PostBuildEvent>
     <!-- vcpkg's VcpkgAppLocalDeploy handles DLL copying automatically -->
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -95,10 +103,15 @@
     <ClCompile Include="..\MailSync\DeltaStream.cpp" />
     <ClCompile Include="..\MailSync\GenericException.cpp" />
     <ClCompile Include="..\MailSync\GoogleContactsWorker.cpp" />
+    <ClCompile Include="..\MailSync\MicrosoftContactsWorker.cpp" />
+    <ClCompile Include="..\MailSync\MicrosoftCalendarWorker.cpp" />
+    <ClCompile Include="..\MailSync\GraphICS.cpp" />
     <ClCompile Include="..\MailSync\MailProcessor.cpp" />
     <ClCompile Include="..\MailSync\MailStore.cpp" />
     <ClCompile Include="..\MailSync\MailStoreTransaction.cpp" />
     <ClCompile Include="..\MailSync\MailUtils.cpp" />
+    <ClCompile Include="..\MailSync\Placement.cpp" />
+    <ClCompile Include="..\MailSync\SearchWorker.cpp" />
     <ClCompile Include="..\MailSync\main.cpp" />
     <ClCompile Include="..\MailSync\MetadataExpirationWorker.cpp" />
     <ClCompile Include="..\MailSync\MetadataWorker.cpp" />
