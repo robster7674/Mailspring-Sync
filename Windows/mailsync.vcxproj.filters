@@ -66,6 +66,9 @@
     <ClCompile Include="..\MailSync\SyncException.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\MailSync\LocalStoreWorker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\MailSync\SyncWorker.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

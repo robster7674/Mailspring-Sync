@@ -772,6 +772,17 @@ void TaskProcessor::cleanupOldTasksAtRuntime() {
     }
 }
 
+// Tasks a local archive account can run: the ones that need no mail server. Everything
+// else is refused until the archive implements it on disk.
+bool TaskProcessor::localArchiveSupportsTask(const string & cname) {
+    static const set<string> supported = {
+        "SyncbackMetadataTask",
+        "SendFeatureUsageEventTask",
+        "ChangeRoleMappingTask",
+    };
+    return supported.count(cname) > 0;
+}
+
 // PerformLocal is run from the main thread as tasks are received from the client
 
 void TaskProcessor::performLocal(Task * task) {
@@ -789,6 +800,11 @@ void TaskProcessor::performLocal(Task * task) {
     try {
         if (task->accountId() != account->id()) {
             throw SyncException("generic", "You must provide an account id.", false);
+        }
+        if (account->isLocal() && !localArchiveSupportsTask(cname)) {
+            // Refused before the local phase changes anything, so the database never
+            // disagrees with the files on disk.
+            throw SyncException("local-archive-unsupported", cname + " is not supported in a local archive yet.", false);
         }
 
         if (cname == "ChangeUnreadTask") {
@@ -897,6 +913,31 @@ void TaskProcessor::performLocal(Task * task) {
     }
 
     store->save(task);
+}
+
+// Runs the remote phase of every task waiting for it, including tasks queued by the tasks
+// it runs (eg: A SendDraftTask queueing a SyncbackMetadataTask), which is why it pages by
+// rowid rather than reading the queue once.
+void TaskProcessor::performRemoteForQueuedTasks() {
+    // Ensure our pile of completed tasks doesn't grow unbounded
+    cleanupOldTasksAtRuntime();
+
+    int rowid = -1;
+    SQLite::Statement statement(store->db(), "SELECT rowid, data FROM Task WHERE accountId = ? AND status = \"remote\" AND rowid > ?");
+    vector<shared_ptr<Task>> tasks;
+    do {
+        tasks = {};
+        statement.bind(1, account->id());
+        statement.bind(2, rowid);
+        while (statement.executeStep()) {
+            tasks.push_back(make_shared<Task>(statement));
+            rowid = max(rowid, statement.getColumn("rowid").getInt());
+        }
+        statement.reset();
+        for (auto & task : tasks) {
+            performRemote(task.get());
+        }
+    } while (tasks.size() > 0);
 }
 
 // PerformRemote is run from the foreground worker

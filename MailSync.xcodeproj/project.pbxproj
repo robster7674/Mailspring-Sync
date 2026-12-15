@@ -38,6 +38,7 @@
 		436489981EF32A81007816EC /* MailStore.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 436489961EF32A81007816EC /* MailStore.cpp */; };
 		4364899B1EF335A9007816EC /* DeltaStream.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 436489991EF335A9007816EC /* DeltaStream.cpp */; };
 		436489A01EF35572007816EC /* SyncWorker.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4364899E1EF35572007816EC /* SyncWorker.cpp */; };
+		4C0CA1A01F0000000000A001 /* LocalStoreWorker.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4C0CA1A01F0000000000A002 /* LocalStoreWorker.cpp */; };
 		4368DCBC1F43851A00F22FFD /* exceptions.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4368DCAC1F43851A00F22FFD /* exceptions.cpp */; };
 		4368DCBD1F43851A00F22FFD /* filelib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4368DCAE1F43851A00F22FFD /* filelib.cpp */; };
 		4368DCBF1F43851A00F22FFD /* simpio.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4368DCB21F43851A00F22FFD /* simpio.cpp */; };
@@ -222,6 +223,8 @@
 		4364899D1EF3449A007816EC /* json.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = json.hpp; sourceTree = "<group>"; };
 		4364899E1EF35572007816EC /* SyncWorker.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = SyncWorker.cpp; sourceTree = "<group>"; };
 		4364899F1EF35572007816EC /* SyncWorker.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = SyncWorker.hpp; sourceTree = "<group>"; };
+		4C0CA1A01F0000000000A002 /* LocalStoreWorker.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = LocalStoreWorker.cpp; sourceTree = "<group>"; };
+		4C0CA1A01F0000000000A003 /* LocalStoreWorker.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = LocalStoreWorker.hpp; sourceTree = "<group>"; };
 		4368DCAC1F43851A00F22FFD /* exceptions.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = exceptions.cpp; sourceTree = "<group>"; };
 		4368DCAD1F43851A00F22FFD /* exceptions.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = exceptions.h; sourceTree = "<group>"; };
 		4368DCAE1F43851A00F22FFD /* filelib.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = filelib.cpp; sourceTree = "<group>"; };
@@ -417,6 +420,8 @@
 				43DC3C511F666E1B0060A9B8 /* MetadataExpirationWorker.cpp */,
 				4364899F1EF35572007816EC /* SyncWorker.hpp */,
 				4364899E1EF35572007816EC /* SyncWorker.cpp */,
+				4C0CA1A01F0000000000A003 /* LocalStoreWorker.hpp */,
+				4C0CA1A01F0000000000A002 /* LocalStoreWorker.cpp */,
 				4378B8351F439F8A00C65630 /* GenericException.hpp */,
 				4378B8361F439FAD00C65630 /* GenericException.cpp */,
 				43CA9A0C1F0DA48D001A24A0 /* SyncException.hpp */,
@@ -739,6 +744,7 @@
 				4378B8371F439FAD00C65630 /* GenericException.cpp in Sources */,
 				4364899B1EF335A9007816EC /* DeltaStream.cpp in Sources */,
 				436489A01EF35572007816EC /* SyncWorker.cpp in Sources */,
+				4C0CA1A01F0000000000A001 /* LocalStoreWorker.cpp in Sources */,
 				43EAFEDA1EFEF7110046589B /* File.cpp in Sources */,
 				436489951EF32866007816EC /* MailUtils.cpp in Sources */,
 				436489341EF2E905007816EC /* main.cpp in Sources */,

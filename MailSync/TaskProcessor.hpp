@@ -60,12 +60,15 @@ class TaskProcessor {
 public:
     TaskProcessor(shared_ptr<Account> account, MailStore * store, IMAPSession * session);
 
+    static bool localArchiveSupportsTask(const string & cname);
+
     void cleanupTasksAfterLaunch();
     void cleanupOldTasksAtRuntime();
     void removeLateSentCopies(Folder & sent);
     
     void performLocal(Task * task);
     void performRemote(Task * task);
+    void performRemoteForQueuedTasks();
     void cancel(string taskId);
     
 private:
